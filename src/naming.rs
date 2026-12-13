@@ -1,13 +1,27 @@
 //! Deterministic, collision-free names for the flat view.
 //!
-//! A basename that is unique in the whole tree is kept as is. Every file whose
-//! basename occurs more than once gets a tag derived from its relative path:
-//! `stem~1a2b3c4d.ext`. Given the same tree (sorted by relative path) the
-//! result is always the same, so names can be quoted in reports.
+//! Depending on [`NameMode`], a file is named by its basename (kept when it is
+//! unique in the tree), by its parent directory and basename, or by its whole
+//! relative path. Whatever is still ambiguous gets a tag derived from the
+//! relative path: `stem~1a2b3c4d.ext`. Given the same tree (sorted by relative
+//! path) the result is always the same, so names can be quoted in reports.
 
+use clap::ValueEnum;
 use std::collections::{HashMap, HashSet};
 
 const NAME_MAX: usize = 255;
+/// Joins directory names and the basename in `parent` and `path` names.
+const SEP: &[u8] = b"__";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
+pub enum NameMode {
+    /// colliding names get a hash of their path: large~1a2b3c4d.jpg
+    Hash,
+    /// colliding names get their parent directory: IMG_0001.JPG__large.jpg
+    Parent,
+    /// every file is named by its relative path: photos__1__IMG_0001.JPG__large.jpg
+    Path,
+}
 
 /// Key used to decide whether two names collide.
 pub fn fold(name: &[u8], fold_case: bool) -> Vec<u8> {
@@ -54,6 +68,56 @@ fn truncate(s: &[u8], max: usize) -> &[u8] {
     }
 }
 
+/// Cut from the left to at most `max` bytes without splitting a UTF-8 character.
+fn truncate_left(s: &[u8], max: usize) -> &[u8] {
+    if s.len() <= max {
+        return s;
+    }
+    let mut start = s.len() - max;
+    if std::str::from_utf8(s).is_ok() {
+        while start < s.len() && (s[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+    }
+    &s[start..]
+}
+
+/// `prefix__base`, shortening the prefix from the left to fit NAME_MAX.
+fn prefixed(prefix: &[u8], base: &[u8]) -> Vec<u8> {
+    let room = NAME_MAX.saturating_sub(base.len() + SEP.len());
+    if room == 0 || prefix.is_empty() {
+        return base.to_vec();
+    }
+    let mut out = truncate_left(prefix, room).to_vec();
+    out.extend_from_slice(SEP);
+    out.extend_from_slice(base);
+    out
+}
+
+/// Directory components of a relative path (everything but the basename).
+fn dirs(rel: &[u8]) -> Vec<&[u8]> {
+    let mut parts: Vec<&[u8]> = rel
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .collect();
+    parts.pop();
+    parts
+}
+
+type Candidate = fn(&[u8], &[u8]) -> Option<Vec<u8>>;
+
+fn by_basename(_rel: &[u8], base: &[u8]) -> Option<Vec<u8>> {
+    Some(base.to_vec())
+}
+
+fn by_parent(rel: &[u8], base: &[u8]) -> Option<Vec<u8>> {
+    dirs(rel).last().map(|parent| prefixed(parent, base))
+}
+
+fn by_path(rel: &[u8], base: &[u8]) -> Option<Vec<u8>> {
+    Some(prefixed(&dirs(rel).join(SEP), base))
+}
+
 fn tagged(base: &[u8], tag: &str) -> Vec<u8> {
     let (stem, ext) = split_ext(base);
     let room = NAME_MAX - 1 - tag.len() - ext.len();
@@ -66,25 +130,47 @@ fn tagged(base: &[u8], tag: &str) -> Vec<u8> {
 
 /// `files` are (relative path, basename) pairs, already sorted by relative
 /// path. Returns one name per input, unique under `fold`.
-pub fn assign(files: &[(&[u8], &[u8])], fold_case: bool) -> Vec<Vec<u8>> {
-    let mut count: HashMap<Vec<u8>, u32> = HashMap::new();
-    for (_, base) in files {
-        *count.entry(fold(base, fold_case)).or_default() += 1;
-    }
+///
+/// Candidates are tried level by level (e.g. basename, then parent__basename);
+/// a file takes the first candidate that no other file shares and that is not
+/// taken yet. Names fixed at an earlier level are reserved first, so a later,
+/// generated name can never steal a real file's name.
+pub fn assign(files: &[(&[u8], &[u8])], fold_case: bool, mode: NameMode) -> Vec<Vec<u8>> {
+    let levels: &[Candidate] = match mode {
+        NameMode::Hash => &[by_basename],
+        NameMode::Parent => &[by_basename, by_parent],
+        NameMode::Path => &[by_path],
+    };
+    let n = files.len();
+    let mut out: Vec<Option<Vec<u8>>> = vec![None; n];
+    let mut used: HashSet<Vec<u8>> = HashSet::with_capacity(n);
+    // The most specific candidate seen, which gets the hash tag at the end.
+    let mut best: Vec<Vec<u8>> = files.iter().map(|(_, base)| base.to_vec()).collect();
 
-    let mut used: HashSet<Vec<u8>> = HashSet::with_capacity(files.len());
-    let mut out: Vec<Option<Vec<u8>>> = vec![None; files.len()];
-
-    // Unique basenames first, so a generated name can never steal a real one.
-    for (i, (_, base)) in files.iter().enumerate() {
-        let key = fold(base, fold_case);
-        if count[&key] == 1 {
-            used.insert(key);
-            out[i] = Some(base.to_vec());
+    for level in levels {
+        let cands: Vec<Option<Vec<u8>>> = (0..n)
+            .map(|i| match out[i] {
+                None => level(files[i].0, files[i].1),
+                Some(_) => None,
+            })
+            .collect();
+        let mut count: HashMap<Vec<u8>, u32> = HashMap::new();
+        for c in cands.iter().flatten() {
+            *count.entry(fold(c, fold_case)).or_default() += 1;
+        }
+        for (i, cand) in cands.into_iter().enumerate() {
+            let Some(cand) = cand else { continue };
+            let key = fold(&cand, fold_case);
+            if count[&key] == 1 && !used.contains(&key) {
+                used.insert(key);
+                out[i] = Some(cand);
+            } else {
+                best[i] = cand;
+            }
         }
     }
 
-    for (i, (rel, base)) in files.iter().enumerate() {
+    for (i, (rel, _)) in files.iter().enumerate() {
         if out[i].is_some() {
             continue;
         }
@@ -95,7 +181,7 @@ pub fn assign(files: &[(&[u8], &[u8])], fold_case: bool) -> Vec<Vec<u8>> {
                 1 => format!("{h:016x}"),
                 n => format!("{h:016x}-{}", n - 1),
             };
-            let cand = tagged(base, &tag);
+            let cand = tagged(&best[i], &tag);
             if used.insert(fold(&cand, fold_case)) {
                 out[i] = Some(cand);
                 break;
@@ -110,11 +196,15 @@ mod tests {
     use super::*;
 
     fn run(rels: &[&str], fold_case: bool) -> Vec<String> {
+        run_mode(rels, fold_case, NameMode::Hash)
+    }
+
+    fn run_mode(rels: &[&str], fold_case: bool, mode: NameMode) -> Vec<String> {
         let pairs: Vec<(&[u8], &[u8])> = rels
             .iter()
             .map(|r| (r.as_bytes(), r.rsplit('/').next().unwrap().as_bytes()))
             .collect();
-        assign(&pairs, fold_case)
+        assign(&pairs, fold_case, mode)
             .into_iter()
             .map(|n| String::from_utf8(n).unwrap())
             .collect()
@@ -173,6 +263,62 @@ mod tests {
             assert!(name.len() <= NAME_MAX, "{}", name.len());
             assert!(name.ends_with(".jpeg"));
         }
+    }
+
+    #[test]
+    fn parent_mode() {
+        let rels = [
+            "photos/1/IMG_0001.JPG/large.jpg",
+            "photos/1/IMG_0002.JPG/large.jpg",
+            "photos/0.jpg",
+            "photos/x/0.jpg",
+        ];
+        assert_eq!(
+            run_mode(&rels, true, NameMode::Parent),
+            [
+                "IMG_0001.JPG__large.jpg",
+                "IMG_0002.JPG__large.jpg",
+                "photos__0.jpg",
+                "x__0.jpg"
+            ]
+        );
+    }
+
+    #[test]
+    fn parent_mode_still_ambiguous_gets_hash() {
+        let rels = ["a/1/large.jpg", "b/1/large.jpg"];
+        let n = run_mode(&rels, false, NameMode::Parent);
+        assert_eq!(n[0], format!("1__large~{}.jpg", tag8("a/1/large.jpg")));
+        assert_eq!(n[1], format!("1__large~{}.jpg", tag8("b/1/large.jpg")));
+    }
+
+    #[test]
+    fn parent_mode_does_not_steal_real_names() {
+        // a real file is literally called "a__x.jpg"
+        let n = run_mode(
+            &["a/x.jpg", "b/x.jpg", "c/a__x.jpg"],
+            false,
+            NameMode::Parent,
+        );
+        assert_eq!(n[2], "a__x.jpg");
+        assert_eq!(n[1], "b__x.jpg");
+        assert_eq!(n[0], format!("a__x~{}.jpg", tag8("a/x.jpg")));
+    }
+
+    #[test]
+    fn path_mode() {
+        assert_eq!(
+            run_mode(&["a/b/c.jpg", "d.jpg"], false, NameMode::Path),
+            ["a__b__c.jpg", "d.jpg"]
+        );
+    }
+
+    #[test]
+    fn long_prefix_is_cut_from_the_left() {
+        let deep = format!("{}/{}/x.jpg", "p".repeat(200), "q".repeat(100));
+        let name = &run_mode(&[&deep], false, NameMode::Path)[0];
+        assert_eq!(name.len(), NAME_MAX);
+        assert!(name.ends_with(&format!("{}__x.jpg", "q".repeat(100))));
     }
 
     #[test]

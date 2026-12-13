@@ -60,6 +60,9 @@ struct Cli {
     /// Do not descend into other filesystems
     #[arg(short = 'x', long)]
     one_file_system: bool,
+    /// How files are named in the flat view
+    #[arg(short = 'n', long, value_enum, default_value_t = naming::NameMode::Parent)]
+    names: naming::NameMode,
     /// How names are compared when detecting collisions
     #[arg(long, value_enum, default_value_t = CaseMode::Auto)]
     case: CaseMode,
@@ -155,7 +158,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             (f.rel.as_os_str().as_bytes(), base)
         })
         .collect();
-    let names = naming::assign(&pairs, fold_case);
+    let names = naming::assign(&pairs, fold_case, cli.names);
     drop(pairs);
     let renamed = names
         .iter()
@@ -186,7 +189,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
     }
     eprintln!(
-        "flatmount: {} files in {} dirs scanned in {:.2?}; {} renamed because of name collisions; \
+        "flatmount: {} files in {} dirs scanned in {:.2?}; {} differ from the original basename; \
          skipped {} symlinks, {} special files, {} other filesystems; {} errors",
         entries.len(),
         s.dirs,

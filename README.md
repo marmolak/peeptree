@@ -7,7 +7,15 @@ flatmount [VOLBY] <SOURCE> [MOUNTPOINT]
 ```
 
 - Paralelně (rayon) projde `SOURCE` a všechny jeho podadresáře. Každý běžný soubor ukáže přímo v `MOUNTPOINT`.
-- Unikátní jména zůstávají beze změny. **Všechny** soubory, jejichž jméno se ve stromu opakuje, dostanou tag z hashe původní cesty: `IMG_0001~1a2b3c4d.jpg`. Pojmenování je deterministické, takže stejný strom dá vždy stejná jména.
+- Pojmenování určuje `-n` / `--names`. Je deterministické, takže stejný strom dá vždy stejná jména:
+
+  | Režim | Unikátní jméno | Opakující se jméno |
+  |---|---|---|
+  | `parent` (výchozí) | beze změny | `IMG_0001.JPG__large.jpg` (nadřazený adresář + jméno) |
+  | `hash` | beze změny | `large~1a2b3c4d.jpg` (hash původní cesty) |
+  | `path` | celá cesta: `photos__1__IMG_0001.JPG__large.jpg` | totéž |
+
+  Pokud jméno není jednoznačné ani tak (např. `a/1/large.jpg` a `b/1/large.jpg`), přidá se hash: `1__large~1a2b3c4d.jpg`. Vygenerované jméno nikdy nepřebije skutečný soubor stejného jména. Příliš dlouhé cesty se zkracují zleva, takže jméno souboru zůstane celé.
 - `--manifest FILE` zapíše TSV s mapováním `jméno → původní cesta, size, mode, uid, gid, mtime, ctime, dev, ino, nlink, content_type`. Soubor nesmí existovat a nesmí ležet uvnitř zdroje. Bez `MOUNTPOINT` se manifest vypíše na stdout (dry run).
 - Symlinky, FIFO, sockety a zařízení se přeskakují (počty jsou v souhrnu). Symlinky se nikdy nenásledují.
 - Odpojení: Ctrl-C v terminálu, kde flatmount běží.
