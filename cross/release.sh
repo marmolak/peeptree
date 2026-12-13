@@ -12,7 +12,7 @@ for target in aarch64-apple-darwin x86_64-unknown-linux-musl; do
     cargo zigbuild --release --target "$target"
     name="flatmount-$version-$target"
     mkdir "dist/$name"
-    cp "target/$target/release/flatmount" README.md "dist/$name/"
+    cp "target/$target/release/flatmount" README.md LICENSE "dist/$name/"
     tar -C dist -czf "dist/$name.tar.gz" "$name"
     rm -r "dist/$name"
 done

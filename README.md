@@ -76,3 +76,7 @@ Z macFUSE se při buildu nic nelinkuje. `fuser` 0.20 si jeho framework MFMount n
 ```sh
 cross/release.sh     # dist/: tarbally pro Linux x86_64 a macOS arm64 + SHA256SUMS
 ```
+
+## Licence
+
+MIT, viz [LICENSE](LICENSE).
