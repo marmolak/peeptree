@@ -1,0 +1,334 @@
+mod filter;
+mod flatfs;
+mod guard;
+mod manifest;
+mod naming;
+mod ro;
+mod signals;
+mod walk;
+
+use clap::{Parser, ValueEnum};
+use flatfs::{Entry, FlatFs};
+use fuser::{Config, MountOption, SessionACL};
+use rayon::slice::ParallelSliceMut;
+use std::error::Error;
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::BufWriter;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum CaseMode {
+    /// insensitive on macOS, sensitive elsewhere
+    Auto,
+    Sensitive,
+    Insensitive,
+}
+
+/// Read-only flat view of a whole directory tree, for browsing evidence.
+///
+/// Every regular file below SOURCE appears directly in MOUNTPOINT. Names that
+/// occur more than once get a tag from their original path (name~1a2b3c4d.ext).
+/// Without MOUNTPOINT only the manifest is printed.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// Directory to scan (should be on a read-only or noatime mount)
+    #[arg(required_unless_present = "list_types")]
+    source: Option<PathBuf>,
+    /// Where to mount the flat view
+    mountpoint: Option<PathBuf>,
+    /// Only include files of these groups (comma separated, may repeat); see --list-types
+    #[arg(short = 't', long = "type", value_name = "TYPE", value_delimiter = ',',
+          value_parser = clap::builder::PossibleValuesParser::new(filter::preset_names()))]
+    types: Vec<String>,
+    /// Only include files with these extensions (comma separated, may repeat; adds to -t)
+    #[arg(short = 'e', long = "ext", value_name = "EXT", value_delimiter = ',')]
+    exts: Vec<String>,
+    /// How -t/-e are matched: by extension, by file signature (reads the first
+    /// 8 KiB of every file), or by either
+    #[arg(short = 'm', long = "match", value_enum, default_value_t = filter::MatchMode::Name)]
+    match_mode: filter::MatchMode,
+    /// Print the extensions of each -t group and exit
+    #[arg(long)]
+    list_types: bool,
+    /// Scanner threads [default: number of CPUs]
+    #[arg(short = 'j', long)]
+    threads: Option<usize>,
+    /// Do not descend into other filesystems
+    #[arg(short = 'x', long)]
+    one_file_system: bool,
+    /// How names are compared when detecting collisions
+    #[arg(long, value_enum, default_value_t = CaseMode::Auto)]
+    case: CaseMode,
+    /// Write the name -> original path mapping (TSV) to this new file
+    #[arg(long, value_name = "FILE")]
+    manifest: Option<PathBuf>,
+    /// Let other users see the mount (needs user_allow_other in /etc/fuse.conf)
+    #[arg(long)]
+    allow_other: bool,
+    /// Scan even if the source would get its access times updated
+    #[arg(long)]
+    allow_atime: bool,
+    /// Extra FUSE mount option(s), comma separated, may repeat (e.g. -o backend=fskit)
+    #[arg(short = 'o', value_name = "OPT", value_delimiter = ',')]
+    mount_opts: Vec<String>,
+    /// Mount with only `ro` plus the -o options (Linux; on macOS this is the default)
+    #[arg(long)]
+    minimal_mount: bool,
+}
+
+fn main() {
+    if let Err(e) = run(Cli::parse()) {
+        eprintln!("flatmount: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
+    let signals = signals::install()?;
+    if let Some(n) = cli.threads {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build_global()?;
+    }
+    if cli.list_types {
+        for (name, exts) in filter::PRESETS {
+            println!("{name}: {}", exts.join(", "));
+        }
+        return Ok(());
+    }
+    let source = cli
+        .source
+        .as_ref()
+        .expect("required by clap")
+        .canonicalize()?;
+    let ext_filter = filter::ExtFilter::new(&cli.types, &cli.exts);
+    if ext_filter.is_none() && cli.match_mode != filter::MatchMode::Name {
+        return Err("--match content/any needs a selection with -t or -e".into());
+    }
+    let fold_case = match cli.case {
+        CaseMode::Auto => cfg!(target_os = "macos"),
+        CaseMode::Sensitive => false,
+        CaseMode::Insensitive => true,
+    };
+    if cli.allow_atime {
+        eprintln!("flatmount: WARNING: --allow-atime, access times in the source may change");
+    }
+
+    // Fail before the (possibly long) scan, not after it.
+    let manifest_file = match &cli.manifest {
+        Some(path) => {
+            ensure_outside(path, &source)?;
+            Some(File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?)
+        }
+        None => None,
+    };
+
+    if let Some(mp) = &cli.mountpoint {
+        check_mountpoint(mp)?;
+    }
+
+    let t0 = Instant::now();
+    let guard = guard::AtimeGuard::new(cli.allow_atime);
+    let mut res = walk::walk(
+        &source,
+        cli.one_file_system,
+        ext_filter.as_ref(),
+        cli.match_mode,
+        &guard,
+    )?;
+    res.files.par_sort_unstable_by(|a, b| {
+        a.rel
+            .as_os_str()
+            .as_bytes()
+            .cmp(b.rel.as_os_str().as_bytes())
+    });
+
+    let pairs: Vec<(&[u8], &[u8])> = res
+        .files
+        .iter()
+        .map(|f| {
+            let base = f.path.file_name().unwrap_or_default().as_bytes();
+            (f.rel.as_os_str().as_bytes(), base)
+        })
+        .collect();
+    let names = naming::assign(&pairs, fold_case);
+    drop(pairs);
+    let renamed = names
+        .iter()
+        .zip(&res.files)
+        .filter(|(n, f)| n.as_slice() != f.path.file_name().unwrap_or_default().as_bytes())
+        .count();
+    let entries: Vec<Entry> = names
+        .into_iter()
+        .zip(res.files)
+        .map(|(n, found)| Entry {
+            name: OsString::from_vec(n),
+            found,
+        })
+        .collect();
+
+    for e in &res.errors {
+        eprintln!("flatmount: {e}");
+    }
+    let s = &res.stats;
+    if ext_filter.is_some() {
+        eprintln!("flatmount: filter left out {} files", s.filtered);
+        if cli.match_mode != filter::MatchMode::Name {
+            eprintln!(
+                "flatmount: {} files selected by content although their extension does not match \
+                 (see content_type in the manifest)",
+                s.content_only
+            );
+        }
+    }
+    eprintln!(
+        "flatmount: {} files in {} dirs scanned in {:.2?}; {} renamed because of name collisions; \
+         skipped {} symlinks, {} special files, {} other filesystems; {} errors",
+        entries.len(),
+        s.dirs,
+        t0.elapsed(),
+        renamed,
+        s.symlinks,
+        s.special,
+        s.other_fs,
+        res.errors.len()
+    );
+
+    if let (Some(path), Some(f)) = (&cli.manifest, manifest_file) {
+        manifest::write(BufWriter::new(f), &entries)?;
+        eprintln!("flatmount: manifest written to {}", path.display());
+    }
+
+    let Some(mountpoint) = cli.mountpoint.clone() else {
+        if cli.manifest.is_none() {
+            manifest::write(BufWriter::new(std::io::stdout().lock()), &entries)?;
+        }
+        return Ok(());
+    };
+    let config = mount_config(&cli, &source);
+    mount(entries, fold_case, &mountpoint, &config, signals)
+}
+
+/// Never write anything into the evidence.
+fn ensure_outside(path: &Path, source: &Path) -> Result<(), Box<dyn Error>> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent = parent
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", parent.display()))?;
+    if parent.starts_with(source) {
+        return Err(format!(
+            "{} lies inside the source, refusing to write there",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn check_mountpoint(mountpoint: &Path) -> Result<(), Box<dyn Error>> {
+    match std::fs::metadata(mountpoint) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(format!("{} is not a directory", mountpoint.display()).into()),
+        Err(e) => Err(format!("mount point {}: {e}", mountpoint.display()).into()),
+    }
+}
+
+/// macOS mount helpers cannot escape these inside an option value.
+#[cfg(not(target_os = "macos"))]
+fn option_safe(s: &str) -> String {
+    s.replace([',', '\\'], "_")
+}
+
+fn mount_config(cli: &Cli, source: &Path) -> Config {
+    let mut opts = vec![MountOption::RO];
+    // macFUSE's FSKit backend refused the extra options in testing, so macOS
+    // mounts with `ro` only unless more are asked for with -o. Nothing can be
+    // executed from the view anyway: it shows no exec bits.
+    #[cfg(not(target_os = "macos"))]
+    if !cli.minimal_mount {
+        opts.extend([
+            MountOption::NoExec,
+            MountOption::NoSuid,
+            MountOption::NoDev,
+            MountOption::NoAtime,
+            MountOption::FSName(option_safe(&format!("flatmount:{}", source.display()))),
+            MountOption::Subtype("flatmount".into()),
+        ]);
+    }
+    #[cfg(target_os = "macos")]
+    let _ = source;
+    opts.extend(
+        cli.mount_opts
+            .iter()
+            .filter(|o| !o.is_empty())
+            .map(|o| MountOption::CUSTOM(o.clone())),
+    );
+    let mut config = Config::default();
+    config.mount_options = opts;
+    if cli.allow_other {
+        config.acl = SessionACL::All;
+    }
+    config
+}
+
+fn describe(config: &Config) -> String {
+    let mut parts: Vec<String> = config
+        .mount_options
+        .iter()
+        .map(|o| match o {
+            MountOption::RO => "ro".into(),
+            MountOption::NoExec => "noexec".into(),
+            MountOption::NoSuid => "nosuid".into(),
+            MountOption::NoDev => "nodev".into(),
+            MountOption::NoAtime => "noatime".into(),
+            MountOption::FSName(n) => format!("fsname={n}"),
+            MountOption::Subtype(n) => format!("subtype={n}"),
+            MountOption::CUSTOM(c) => c.clone(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    if config.acl == SessionACL::All {
+        parts.push("allow_other".into());
+    }
+    parts.join(",")
+}
+
+fn mount(
+    entries: Vec<Entry>,
+    fold_case: bool,
+    mountpoint: &Path,
+    config: &Config,
+    signals: std::sync::mpsc::Receiver<()>,
+) -> Result<(), Box<dyn Error>> {
+    let described = describe(config);
+    let fs = FlatFs::new(entries, fold_case);
+    let session = match fuser::spawn_mount(fs, mountpoint, config) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("flatmount: mount options: {described}");
+            #[cfg(target_os = "macos")]
+            eprintln!(
+                "flatmount: hint: needs macFUSE 5.5+ with its file system extension enabled in \
+                 System Settings > General > Login Items & Extensions"
+            );
+            return Err(format!("mounting {} failed: {e}", mountpoint.display()).into());
+        }
+    };
+    eprintln!(
+        "flatmount: mounted on {} ({described}), press Ctrl-C to unmount",
+        mountpoint.display()
+    );
+    signals::set_mounted();
+    let _ = signals.recv();
+    // Dropping the session unmounts and waits for it to end.
+    drop(session);
+    eprintln!("flatmount: unmounted");
+    Ok(())
+}
