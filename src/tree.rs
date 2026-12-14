@@ -17,8 +17,11 @@ pub enum Kind {
         children: Vec<usize>,
         /// Folded name -> child.
         index: HashMap<Vec<u8>, usize>,
-        /// The file this directory unpacks (None for the root).
+        /// The file this directory unpacks (None for the root), or the
+        /// SquashFS image it belongs to.
         of: Option<usize>,
+        /// Owner, mode and time from a SquashFS image.
+        meta: Option<FsMeta>,
     },
     /// A regular file from the source.
     File(Found),
@@ -40,7 +43,26 @@ pub enum Kind {
     /// A short text made by peeptree about node `container`, such as why it
     /// could not be unpacked.
     Note { container: usize, text: String },
+    /// A file inside the SquashFS image in node `container`, decompressed
+    /// into memory.
+    FsFile {
+        container: usize,
+        data: Vec<u8>,
+        meta: FsMeta,
+        /// Path inside the image.
+        fs_path: Vec<u8>,
+    },
+    /// A symbolic link inside a SquashFS image. Never followed by peeptree;
+    /// an absolute target points outside the view.
+    Symlink {
+        container: usize,
+        target: Vec<u8>,
+        meta: FsMeta,
+        fs_path: Vec<u8>,
+    },
 }
+
+pub use crate::squashfs::Meta as FsMeta;
 
 /// Where a node's bytes are.
 pub enum Data<'a> {
@@ -83,6 +105,7 @@ impl Tree {
                 children: Vec::new(),
                 index: HashMap::new(),
                 of: None,
+                meta: None,
             },
         };
         Self {
@@ -151,7 +174,9 @@ impl Tree {
             Kind::File(f) => Some(f),
             Kind::Slice { container, .. }
             | Kind::Blob { container, .. }
-            | Kind::Note { container, .. } => self.source(*container),
+            | Kind::Note { container, .. }
+            | Kind::FsFile { container, .. }
+            | Kind::Symlink { container, .. } => self.source(*container),
             Kind::Dir { .. } => None,
         }
     }
@@ -186,7 +211,8 @@ impl Tree {
             },
             Kind::Blob { data, .. } => Data::Mem(data),
             Kind::Note { text, .. } => Data::Mem(text.as_bytes()),
-            Kind::Dir { .. } => return None,
+            Kind::FsFile { data, .. } => Data::Mem(data),
+            Kind::Dir { .. } | Kind::Symlink { .. } => return None,
         })
     }
 }
@@ -200,6 +226,7 @@ mod tests {
             children: Vec::new(),
             index: HashMap::new(),
             of: None,
+            meta: None,
         }
     }
 

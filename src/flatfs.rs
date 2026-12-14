@@ -1,7 +1,7 @@
 //! The read-only FUSE filesystem over a [`Tree`]: the flat root with every
 //! file, and the virtual directories made by --unpack.
 
-use crate::tree::{Data, Kind, Tree};
+use crate::tree::{Data, FsMeta, Kind, Tree};
 use crate::walk::Found;
 use fuser::{
     AccessFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -104,9 +104,25 @@ impl FlatFs {
                     description.clone().into_bytes(),
                 ));
             }
+            Kind::FsFile { fs_path, .. } | Kind::Symlink { fs_path, .. } => {
+                if let Some(image) = self.image_of(idx) {
+                    out.push(("user.peeptree.in_image", self.tree.path(image)));
+                }
+                let mut p = b"/".to_vec();
+                p.extend_from_slice(fs_path);
+                out.push(("user.peeptree.path_in_image", p));
+            }
             Kind::Note { .. } | Kind::Dir { .. } => {}
         }
         out
+    }
+
+    /// The SquashFS image (a part) a file or symlink comes from.
+    fn image_of(&self, idx: usize) -> Option<usize> {
+        match self.tree.nodes[idx].kind {
+            Kind::FsFile { container, .. } | Kind::Symlink { container, .. } => Some(container),
+            _ => None,
+        }
     }
 
     fn idx(&self, ino: INodeNo) -> Option<usize> {
@@ -118,6 +134,15 @@ impl FlatFs {
         let ino = ino_of(idx);
         match &self.tree.nodes[idx].kind {
             Kind::File(f) => file_attr(ino, &f.meta, f.meta.len()),
+            Kind::FsFile { data, meta, .. } => {
+                fs_attr(ino, meta, data.len() as u64, FileType::RegularFile)
+            }
+            Kind::Symlink { target, meta, .. } => {
+                fs_attr(ino, meta, target.len() as u64, FileType::Symlink)
+            }
+            Kind::Dir {
+                meta: Some(meta), ..
+            } => fs_attr(ino, meta, 0, FileType::Directory),
             Kind::Slice { .. } | Kind::Blob { .. } | Kind::Note { .. } => {
                 // times and owner of the source file the data comes from
                 let meta = &self.tree.source(idx).expect("data of a file").meta;
@@ -193,6 +218,34 @@ fn ts(sec: i64, nsec: i64) -> SystemTime {
     }
 }
 
+/// Attributes of an entry of a SquashFS image, from what the image records.
+fn fs_attr(ino: INodeNo, m: &FsMeta, size: u64, kind: FileType) -> FileAttr {
+    let time = UNIX_EPOCH + Duration::from_secs(m.mtime as u64);
+    let perm = match kind {
+        // directories must stay searchable for the view to be browsable
+        FileType::Directory => 0o555,
+        FileType::Symlink => 0o444,
+        _ => m.mode & 0o444,
+    };
+    FileAttr {
+        ino,
+        size,
+        blocks: size.div_ceil(512),
+        atime: time,
+        mtime: time,
+        ctime: time,
+        crtime: time,
+        kind,
+        perm,
+        nlink: if kind == FileType::Directory { 2 } else { 1 },
+        uid: m.uid,
+        gid: m.gid,
+        rdev: 0,
+        blksize: 4096,
+        flags: 0,
+    }
+}
+
 /// Attributes of a file shown with `size` bytes of the original `m`.
 fn file_attr(ino: INodeNo, m: &Metadata, size: u64) -> FileAttr {
     let mtime = ts(m.mtime(), m.mtime_nsec());
@@ -265,6 +318,14 @@ impl Filesystem for FlatFs {
         }
     }
 
+    fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
+        match self.idx(ino).map(|i| &self.tree.nodes[i].kind) {
+            Some(Kind::Symlink { target, .. }) => reply.data(target),
+            Some(_) => reply.error(Errno::EINVAL),
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         match self.idx(ino).map(|i| &self.tree.nodes[i].kind) {
             Some(Kind::Dir { .. }) => reply.opened(FileHandle(0), FopenFlags::empty()),
@@ -298,6 +359,7 @@ impl Filesystem for FlatFs {
                     let child = children[pos - 2];
                     let kind = match self.tree.nodes[child].kind {
                         Kind::Dir { .. } => FileType::Directory,
+                        Kind::Symlink { .. } => FileType::Symlink,
                         _ => FileType::RegularFile,
                     };
                     reply.add(ino_of(child), next, kind, &self.tree.nodes[child].name)

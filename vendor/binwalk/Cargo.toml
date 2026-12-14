@@ -96,5 +96,10 @@ version = "2.5.0"
 version = "0.8.12"
 features = ["xxh32"]
 
+# peeptree: liblzma is the maintained fork of xz2 with the same API; only
+# one crate in a build may link liblzma, and backhand needs this one.
 [dependencies.xz2]
-version = "0.1.7"
+package = "liblzma"
+version = "0.4.8"
+default-features = false
+features = ["static"]

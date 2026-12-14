@@ -18,6 +18,10 @@ Changes against the published crate:
 - `chrono` with `default-features = false, features = ["std"]` (the library
   only formats timestamps, it never reads the clock);
 - a `[lints.rust]` entry silencing a warning about comparing function
-  pointers in a derive.
+  pointers in a derive;
+- the `xz2` dependency is the `liblzma` package (the maintained fork with the
+  same API, renamed so the source still says `xz2`): only one crate in a build
+  may link the liblzma C library, and backhand, which peeptree uses for
+  SquashFS, depends on `liblzma`.
 
 No library source file was changed.

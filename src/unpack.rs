@@ -6,6 +6,8 @@
 //! always cover the whole file.
 
 use crate::decode;
+use crate::squashfs;
+use crate::tree::FsMeta;
 use crate::tree::{Kind, Tree, ROOT};
 use crate::walk::Found;
 use rayon::prelude::*;
@@ -93,6 +95,19 @@ pub struct Stats {
     pub decoded_incomplete: u64,
     /// Compressed parts that could not be decompressed at all.
     pub decode_failed: u64,
+    /// SquashFS images opened, and what they hold.
+    pub filesystems: u64,
+    pub fs_files: u64,
+    pub fs_bytes: u64,
+    pub fs_symlinks: u64,
+    /// Devices, FIFOs, sockets: listed in _not_shown.txt.
+    pub fs_special: u64,
+    /// Files not read because of a limit or an error.
+    pub fs_omitted: u64,
+    /// Entries renamed because their name was taken (case folding).
+    pub fs_renamed: u64,
+    /// SquashFS images that could not be read.
+    pub fs_failed: u64,
     /// Files left out because they are larger than the limit.
     pub too_large: u64,
 }
@@ -197,6 +212,8 @@ pub struct PartTree {
     pub part: Part,
     /// None: not a compressed format (or too deep).
     pub decoded: Option<Result<DecodedTree, String>>,
+    /// The files of a SquashFS image.
+    pub fs: Option<Result<squashfs::Fs, String>>,
 }
 
 pub struct DecodedTree {
@@ -216,8 +233,25 @@ impl Budget {
         self.left.load(Relaxed).min(self.per_stream)
     }
 
+    /// Reserve `n` bytes for one file, or say why not.
+    fn take(&self, n: u64) -> Result<(), String> {
+        if n > self.per_stream {
+            return Err(format!(
+                "not read: larger than --unpack-max-mib ({} MiB)",
+                self.per_stream >> 20
+            ));
+        }
+        if n > self.left.load(Relaxed) {
+            return Err(
+                "not read: the memory limit for --unpack (--unpack-mem-mib) is used up".into(),
+            );
+        }
+        self.spend(n);
+        Ok(())
+    }
+
     fn spend(&self, n: u64) {
-        // (fetch_update is deprecated in new Rust, try_update missing in 1.85)
+        // (fetch_update is deprecated in new Rust, try_update missing in older)
         let mut left = self.left.load(Relaxed);
         while let Err(now) =
             self.left
@@ -248,7 +282,11 @@ fn analyze(bw: &binwalk::Binwalk, data: &[u8], depth: u32, budget: &Budget) -> V
                 let inner = analyze(bw, &decoded.data, depth + 1, budget);
                 Ok(DecodedTree { decoded, inner })
             });
-            PartTree { part, decoded }
+            let fs = (part.name == "squashfs").then(|| {
+                let input = &data[part.offset as usize..(part.offset + part.len) as usize];
+                squashfs::read(input, |n| budget.take(n))
+            });
+            PartTree { part, decoded, fs }
         })
         .collect()
 }
@@ -257,16 +295,113 @@ fn add_dir(tree: &mut Tree, parent: usize, of: usize) -> usize {
     let mut wanted = tree.nodes[of].name.as_bytes().to_vec();
     wanted.extend_from_slice(b".unpacked");
     let dir_name = tree.free_name(parent, &wanted);
-    tree.add(
-        parent,
-        dir_name,
-        Kind::Dir {
-            children: Vec::new(),
-            index: HashMap::new(),
-            of: Some(of),
-        },
-    )
+    tree.add(parent, dir_name, new_dir(of, None))
 }
+
+fn new_dir(of: usize, meta: Option<FsMeta>) -> Kind {
+    Kind::Dir {
+        children: Vec::new(),
+        index: HashMap::new(),
+        of: Some(of),
+        meta,
+    }
+}
+
+/// Show the files of the SquashFS image in node `image` under `dir`.
+fn attach_fs(tree: &mut Tree, dir: usize, image: usize, fs: squashfs::Fs, stats: &mut Stats) {
+    stats.filesystems += 1;
+    // image path -> directory node; entries come parents first
+    let mut dirs: HashMap<Vec<u8>, usize> = HashMap::from([(Vec::new(), dir)]);
+    let mut problems = Vec::new();
+    for e in fs.entries {
+        if e.path.is_empty() {
+            if let Kind::Dir { meta, .. } = &mut tree.nodes[dir].kind {
+                *meta = Some(e.meta);
+            }
+            continue;
+        }
+        let (parent_path, name) = match e.path.iter().rposition(|&b| b == b'/') {
+            Some(i) => (&e.path[..i], &e.path[i + 1..]),
+            None => (&e.path[..0], &e.path[..]),
+        };
+        let Some(&parent) = dirs.get(parent_path) else {
+            problems.push(format!(
+                "{}: its directory is missing in the image",
+                String::from_utf8_lossy(&e.path)
+            ));
+            continue;
+        };
+        // Names that differ only in case collide on macOS: rename, not drop.
+        let shown = tree.free_name(parent, name);
+        if shown.as_bytes() != name {
+            stats.fs_renamed += 1;
+        }
+        let kind = match e.kind {
+            squashfs::EntryKind::Dir => new_dir(image, Some(e.meta)),
+            squashfs::EntryKind::File(data) => {
+                stats.fs_files += 1;
+                stats.fs_bytes += data.len() as u64;
+                Kind::FsFile {
+                    container: image,
+                    data,
+                    meta: e.meta,
+                    fs_path: e.path.clone(),
+                }
+            }
+            squashfs::EntryKind::Symlink(target) => {
+                stats.fs_symlinks += 1;
+                Kind::Symlink {
+                    container: image,
+                    target,
+                    meta: e.meta,
+                    fs_path: e.path.clone(),
+                }
+            }
+            squashfs::EntryKind::Special(what) => {
+                stats.fs_special += 1;
+                problems.push(format!(
+                    "{}: {what}, mode {:o}, owner {}:{} (not shown)",
+                    String::from_utf8_lossy(&e.path),
+                    e.meta.mode,
+                    e.meta.uid,
+                    e.meta.gid
+                ));
+                continue;
+            }
+            squashfs::EntryKind::Omitted(why) => {
+                stats.fs_omitted += 1;
+                problems.push(format!("{}: {why}", String::from_utf8_lossy(&e.path)));
+                continue;
+            }
+        };
+        let idx = tree.add(parent, shown, kind);
+        if let Kind::Dir { .. } = tree.nodes[idx].kind {
+            dirs.insert(e.path, idx);
+        }
+    }
+    if !problems.is_empty() {
+        let mut text = format!(
+            "{} entries of this SquashFS image are not shown as files:\n",
+            problems.len()
+        );
+        for p in problems {
+            text.push_str(&p);
+            text.push('\n');
+        }
+        let name = tree.free_name(dir, NOT_SHOWN.as_bytes());
+        tree.add(
+            dir,
+            name,
+            Kind::Note {
+                container: image,
+                text,
+            },
+        );
+    }
+}
+
+/// Note in a SquashFS directory listing what is not shown as a file.
+pub const NOT_SHOWN: &str = "_not_shown.txt";
 
 /// Name of the decompressed data of `slice_name`: `0x00000000.uimage.out`,
 /// with the extension of its content type when it is recognised
@@ -299,6 +434,30 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                 description: p.description,
             },
         );
+        match pt.fs {
+            None => {}
+            Some(Err(e)) => {
+                stats.fs_failed += 1;
+                let mut name = slice_name.as_bytes().to_vec();
+                name.extend_from_slice(b".unpack_error.txt");
+                let name = tree.free_name(dir, &name);
+                tree.add(
+                    dir,
+                    name,
+                    Kind::Note {
+                        container: slice,
+                        text: format!("could not read the SquashFS image: {e}\n"),
+                    },
+                );
+            }
+            Some(Ok(fs)) => {
+                if let Kind::Slice { description, .. } = &mut tree.nodes[slice].kind {
+                    description.push_str(&format!("; read as SquashFS variant {}", fs.variant));
+                }
+                let sub = add_dir(tree, dir, slice);
+                attach_fs(tree, sub, slice, fs, stats);
+            }
+        }
         match pt.decoded {
             None => {}
             Some(Err(e)) => {
@@ -482,5 +641,56 @@ mod tests {
         // the same gzip alone is the whole file, still shown: it can be
         // decompressed
         assert_eq!(parts(&bw, gz).len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod fs_tests {
+    use super::*;
+    use backhand::{FilesystemWriter, NodeHeader};
+    use std::io::Cursor;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn image() -> Vec<u8> {
+        let h = NodeHeader::new(0o644, 0, 0, 1_700_000_000);
+        let mut w = FilesystemWriter::default();
+        w.push_file(Cursor::new(b"upper".to_vec()), "README", h)
+            .unwrap();
+        w.push_file(Cursor::new(b"lower".to_vec()), "readme", h)
+            .unwrap();
+        w.push_char_device(0x501, "console", NodeHeader::new(0o600, 0, 0, 0))
+            .unwrap();
+        let mut out = Cursor::new(Vec::new());
+        w.write(&mut out).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn case_collisions_are_renamed_and_devices_listed() {
+        let img = image();
+        let fs = squashfs::read(&img, |_| Ok(())).unwrap();
+        let mut tree = Tree::new(true);
+        let dir = tree.add(ROOT, "fs".into(), new_dir(ROOT, None));
+        let mut stats = Stats::default();
+        attach_fs(&mut tree, dir, ROOT, fs, &mut stats);
+        let Kind::Dir { children, .. } = &tree.nodes[dir].kind else {
+            panic!()
+        };
+        let names: Vec<&[u8]> = children
+            .iter()
+            .map(|&c| tree.nodes[c].name.as_bytes())
+            .collect();
+        assert!(names.contains(&&b"README"[..]) || names.contains(&&b"readme"[..]));
+        assert!(names.iter().any(|n| n.ends_with(b"~2")), "{names:?}");
+        assert!(names.contains(&&b"_not_shown.txt"[..]));
+        assert_eq!(
+            (stats.fs_files, stats.fs_special, stats.fs_renamed),
+            (2, 1, 1)
+        );
+        let note = tree.child(dir, b"_not_shown.txt").unwrap();
+        let Kind::Note { text, .. } = &tree.nodes[note].kind else {
+            panic!()
+        };
+        assert!(text.contains("console: character device 0x501"), "{text}");
     }
 }

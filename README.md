@@ -96,6 +96,7 @@ router.bin.unpacked/
     0x007772A0.dtb                device tree
     ...
   0x0023AD30.squashfs             root file system: SquashFS 4.0, xz
+  0x0023AD30.squashfs.unpacked/   its files: etc/, www/, bin/busybox, ...
   0x00619188.unknown.bin          28608 bytes not identified by binwalk
 ```
 
@@ -115,7 +116,9 @@ router.bin.unpacked/
   `user.peeptree.offset`, `user.peeptree.length`,
   `user.peeptree.description` and, inside decompressed data,
   `user.peeptree.cut_from`; for decompressed data
-  `user.peeptree.decompressed_from` and `user.peeptree.description`. Read them
+  `user.peeptree.decompressed_from` and `user.peeptree.description`; for
+  files from a SquashFS image `user.peeptree.in_image` and
+  `user.peeptree.path_in_image`. Read them
   with `xattr -l` (macOS) or `getfattr -d` (Linux).
 - In the manifest, `offset` is the offset in the data the part was cut from:
   the original file, or the decompressed stream its directory unpacks.
@@ -140,8 +143,24 @@ router.bin.unpacked/
   kept for as long as the view is mounted.
 - binwalk sizes a part it cannot measure up to the next part it trusts; parts
   of low confidence (such as AES or CRC tables) say so in their description.
-- File systems inside parts (SquashFS, cpio, tar) are not opened yet: the
-  SquashFS above is shown as an image, not as its files.
+- SquashFS images are opened with [backhand](https://github.com/wcampbell0x2a/backhand)
+  and their files shown in `NAME.unpacked`: SquashFS 4 with any compression
+  (gzip, xz, LZMA, LZO, LZ4, zstd), big endian and vendor variants (AVM,
+  Netgear) and SquashFS 3 with LZMA, as in older routers. The variant that
+  read the image is noted in the part's description.
+  - Files have the owner, permissions and modification time the image
+    records (in the view without write and execute bits; the full mode is in
+    the manifest). Their data is decompressed into memory and counts against
+    `--unpack-max-mib` and `--unpack-mem-mib`.
+  - Symbolic links are shown as symbolic links and never followed by
+    peeptree. An absolute target (`/bin/busybox`) points outside the view, to
+    the analyst's own system.
+  - Devices, FIFOs and sockets, and files not read because of a limit or an
+    error, are listed in `_not_shown.txt` in the image's directory.
+  - Names that differ only in case get `~2` on macOS, where names are
+    compared without case.
+  - Files inside the image are not scanned by binwalk.
+- Other archives inside parts (cpio, tar) are not opened yet.
 
 ## Evidence protection
 
@@ -166,7 +185,7 @@ On macOS, attach the image read-only, for example `hdiutil attach -readonly -nob
 | macOS | **macOS 27** (Golden Gate), Apple Silicon | Required by the FSKit backend of fuser 0.20; binaries are built with `minos 27.0` and do not start on older macOS. macOS 27 no longer runs on Intel Macs, so there is no x86_64 macOS build. |
 | macFUSE | **5.5** | With its file system extension enabled (System Settings → General → Login Items & Extensions). The FSKit backend is used, so no kernel extension is needed. Older macFUSE versions fail to mount. |
 | Linux | kernel with FUSE, `fusermount3` (libfuse 3, package `fuse3`) | Release binaries are static (musl), for x86_64 and arm64. |
-| Rust (to build) | 1.85 | |
+| Rust (to build) | 1.90 | Plus a C and a C++ compiler for the bundled compression libraries (zig provides both when cross-building). |
 
 macFUSE is loaded at run time and is not needed to build.
 
@@ -176,6 +195,9 @@ macFUSE is loaded at run time and is not needed to build.
 cargo test
 cargo build --release
 ```
+
+Without a system C++ compiler, build and test with zig instead, e.g.
+`cargo-zigbuild test --target x86_64-unknown-linux-musl`.
 
 ### Cross-building for macOS on Linux
 

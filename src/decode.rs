@@ -89,9 +89,9 @@ fn run(m: Method, input: &[u8], limit: u64) -> (Vec<u8>, Option<String>) {
     match m {
         Method::Gzip => drain(flate2::read::MultiGzDecoder::new(input), limit),
         Method::Zlib => drain(flate2::read::ZlibDecoder::new(input), limit),
-        Method::Xz => drain(xz2::read::XzDecoder::new_multi_decoder(input), limit),
-        Method::Lzma => match xz2::stream::Stream::new_lzma_decoder(u64::MAX) {
-            Ok(s) => drain(xz2::read::XzDecoder::new_stream(input, s), limit),
+        Method::Xz => drain(liblzma::read::XzDecoder::new_multi_decoder(input), limit),
+        Method::Lzma => match liblzma::stream::Stream::new_lzma_decoder(u64::MAX) {
+            Ok(s) => drain(liblzma::read::XzDecoder::new_stream(input, s), limit),
             Err(e) => (Vec::new(), Some(e.to_string())),
         },
         Method::Bzip2 => drain(bzip2::read::MultiBzDecoder::new(input), limit),
@@ -150,9 +150,9 @@ mod tests {
     }
 
     fn lzma(data: &[u8]) -> Vec<u8> {
-        let opts = xz2::stream::LzmaOptions::new_preset(6).unwrap();
-        let s = xz2::stream::Stream::new_lzma_encoder(&opts).unwrap();
-        let mut e = xz2::write::XzEncoder::new_stream(Vec::new(), s);
+        let opts = liblzma::stream::LzmaOptions::new_preset(6).unwrap();
+        let s = liblzma::stream::Stream::new_lzma_encoder(&opts).unwrap();
+        let mut e = liblzma::write::XzEncoder::new_stream(Vec::new(), s);
         e.write_all(data).unwrap();
         e.finish().unwrap()
     }
