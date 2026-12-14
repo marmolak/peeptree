@@ -12,6 +12,8 @@ mod naming;
 mod ro;
 mod signals;
 mod squashfs;
+mod stat;
+mod store;
 mod tarball;
 mod tree;
 mod ubi;
@@ -30,6 +32,15 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum StoreMode {
+    /// everything in memory: fast, for up to a few million files
+    Memory,
+    /// the list of files and their names in the index (SQLite), little
+    /// memory however many files there are
+    Sqlite,
+}
 
 #[derive(Clone, Copy, ValueEnum)]
 enum CaseMode {
@@ -101,6 +112,10 @@ struct Cli {
     /// Write the name -> original path mapping (TSV) to this new file
     #[arg(long, value_name = "FILE")]
     manifest: Option<PathBuf>,
+    /// Where the list of files is kept: in memory, or in the index file
+    /// (needs --index or --manifest)
+    #[arg(long, value_enum, default_value_t = StoreMode::Memory)]
+    store: StoreMode,
     /// Write the manifest, the errors and the run's status as an SQLite
     /// database to this new file [default with --manifest: MANIFEST.sqlite]
     #[arg(long, value_name = "FILE")]
@@ -218,61 +233,56 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         check_mountpoint(mp)?;
     }
 
+    let store_path = match cli.store {
+        StoreMode::Memory => None,
+        StoreMode::Sqlite => Some(index_path.clone().ok_or(
+            "--store sqlite keeps the files in the index: give --index FILE or --manifest FILE",
+        )?),
+    };
+
     let t0 = Instant::now();
     let guard = guard::AtimeGuard::new(cli.allow_atime);
-    let mut res = walk::walk(
-        &source,
-        cli.one_file_system,
-        ext_filter.as_ref(),
-        cli.match_mode,
-        cli.add_ext,
-        &guard,
-    )?;
-    res.files.par_sort_unstable_by(|a, b| {
-        a.rel
-            .as_os_str()
-            .as_bytes()
-            .cmp(b.rel.as_os_str().as_bytes())
-    });
-
-    // Basenames as shown, before collisions are resolved.
-    let mut generated = Vec::with_capacity(res.files.len());
-    let bases: Vec<Vec<u8>> = res
-        .files
-        .iter()
-        .map(|f| {
-            let base = f.path.file_name().unwrap_or_default().as_bytes();
-            let added = match (&f.content, cli.add_ext) {
-                (Some(t), true) => ext::content_ext(base, t),
-                _ => None,
-            };
-            generated.push(added.is_some());
-            match added {
-                Some(e) => naming::with_ext(base, e),
-                None => base.to_vec(),
-            }
-        })
-        .collect();
-    let pairs: Vec<(&[u8], &[u8])> = res
-        .files
-        .iter()
-        .zip(&bases)
-        .map(|(f, base)| (f.rel.as_os_str().as_bytes(), base.as_slice()))
-        .collect();
-    let names = naming::assign(&pairs, &generated, fold_case, cli.names);
-    let ext_added = generated.iter().filter(|&&g| g).count();
-    drop(pairs);
-    drop(bases);
-    let renamed = names
-        .iter()
-        .zip(&res.files)
-        .filter(|(n, f)| n.as_slice() != f.path.file_name().unwrap_or_default().as_bytes())
-        .count();
-    let files = names.len();
     let mut tree = tree::Tree::new(fold_case);
-    for (n, found) in names.into_iter().zip(res.files) {
-        tree.add(tree::ROOT, OsString::from_vec(n), tree::Kind::File(found));
-    }
+    let (res, store, files, renamed, ext_added) = match &store_path {
+        None => {
+            let (res, files, renamed, ext_added) =
+                scan_to_memory(&cli, &source, ext_filter.as_ref(), &guard, &mut tree)?;
+            (res, None, files, renamed, ext_added)
+        }
+        Some(path) => {
+            let db = store::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let (tx, writer) = store::writer(db, cli.add_ext);
+            let sink = |batch: Vec<walk::Found>| {
+                // if the writer failed, joining it below says why
+                let _ = tx.send(batch);
+            };
+            let res = walk::walk(
+                &source,
+                cli.one_file_system,
+                ext_filter.as_ref(),
+                cli.match_mode,
+                cli.add_ext,
+                &guard,
+                Some(&sink),
+            );
+            drop(tx);
+            let db = writer
+                .join()
+                .expect("index writer thread")
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let res = res?;
+            let store = store::finish(db, source.clone(), fold_case, cli.names)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let (files, renamed, ext_added) = store.counts();
+            (
+                res,
+                Some(store),
+                files as usize,
+                renamed as usize,
+                ext_added as usize,
+            )
+        }
+    };
 
     for e in &res.errors {
         eprintln!("peeptree: {}: {}", e.path.display(), e.message);
@@ -310,11 +320,44 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     let mut problems = Vec::new();
     if cli.unpack {
         let t1 = Instant::now();
-        let mut u = unpack::unpack(
-            &mut tree,
+        let mut unpacker = unpack::Unpacker::new(
             cli.unpack_max_mib.saturating_mul(1 << 20),
             cli.unpack_mem_mib.saturating_mul(1 << 20),
         );
+        match &store {
+            None => {
+                let roots: Vec<usize> = match &tree.nodes[tree::ROOT].kind {
+                    tree::Kind::Dir { children, .. } => children.clone(),
+                    _ => unreachable!(),
+                };
+                for chunk in roots.chunks(4096) {
+                    let items = chunk
+                        .iter()
+                        .filter_map(|&idx| match &tree.nodes[idx].kind {
+                            tree::Kind::File(f) => Some(unpack::Candidate {
+                                node: Some(idx),
+                                name: tree.nodes[idx].name.clone(),
+                                found: f.clone(),
+                            }),
+                            _ => None,
+                        })
+                        .collect();
+                    unpacker.batch(&mut tree, items, &|_| false);
+                }
+            }
+            Some(st) => st.for_each(4096, |entries| {
+                let items = entries
+                    .into_iter()
+                    .map(|e| unpack::Candidate {
+                        node: None,
+                        name: e.name,
+                        found: e.found,
+                    })
+                    .collect();
+                unpacker.batch(&mut tree, items, &|name| st.taken(name));
+            }),
+        }
+        let mut u = unpacker.stats;
         problems = std::mem::take(&mut u.problems);
         let errors: Vec<_> = problems.iter().filter(|p| !p.limit).collect();
         for p in &errors {
@@ -382,18 +425,25 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         eprintln!("peeptree: error report written to {}", path.display());
     }
     if let Some(path) = &index_path {
-        index::write(
-            path,
-            manifest::tree_rows(&tree),
-            &status,
-            &res.errors,
-            &problems,
-        )
+        let rows = manifest::tree_rows(&tree);
+        match &store {
+            None => index::write(path, rows, &status, &res.errors, &problems),
+            Some(st) => st.with_db(|db| {
+                index::write_into(db, Some(&source), rows, &status, &res.errors, &problems)
+            }),
+        }
         .map_err(|e| format!("{}: {e}", path.display()))?;
         eprintln!("peeptree: index written to {}", path.display());
     }
+    // the manifest's rows: the store's files first, as in memory
+    let rows = || -> Box<dyn Iterator<Item = manifest::Row> + '_> {
+        match &store {
+            None => Box::new(manifest::tree_rows(&tree)),
+            Some(st) => Box::new(st.rows().chain(manifest::tree_rows(&tree))),
+        }
+    };
     if let (Some(path), Some(f)) = (&cli.manifest, manifest_file) {
-        manifest::write(BufWriter::new(f), manifest::tree_rows(&tree), &status)?;
+        manifest::write(BufWriter::new(f), rows(), &status)?;
         eprintln!("peeptree: manifest written to {}", path.display());
     }
     if !status.complete() {
@@ -416,11 +466,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
 
     let Some(mountpoint) = cli.mountpoint.clone() else {
         if cli.manifest.is_none() {
-            manifest::write(
-                BufWriter::new(std::io::stdout().lock()),
-                manifest::tree_rows(&tree),
-                &status,
-            )?;
+            manifest::write(BufWriter::new(std::io::stdout().lock()), rows(), &status)?;
         }
         return Ok(code);
     };
@@ -429,8 +475,74 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         return Ok(code);
     }
     let config = mount_config(&cli, &source);
-    mount(tree, &mountpoint, &config, signals)?;
+    mount(tree, store, &mountpoint, &config, signals)?;
     Ok(code)
+}
+
+/// Scan into memory and name the files there: the tree's root gets every
+/// file. Returns the scan's result (without the files), and how many files
+/// there are, are renamed, and got an extension from their content.
+fn scan_to_memory(
+    cli: &Cli,
+    source: &Path,
+    ext_filter: Option<&filter::ExtFilter>,
+    guard: &guard::AtimeGuard,
+    tree: &mut tree::Tree,
+) -> Result<(walk::WalkResult, usize, usize, usize), Box<dyn Error>> {
+    let mut res = walk::walk(
+        source,
+        cli.one_file_system,
+        ext_filter,
+        cli.match_mode,
+        cli.add_ext,
+        guard,
+        None,
+    )?;
+    res.files.par_sort_unstable_by(|a, b| {
+        a.rel
+            .as_os_str()
+            .as_bytes()
+            .cmp(b.rel.as_os_str().as_bytes())
+    });
+
+    // Basenames as shown, before collisions are resolved.
+    let mut generated = Vec::with_capacity(res.files.len());
+    let bases: Vec<Vec<u8>> = res
+        .files
+        .iter()
+        .map(|f| {
+            let base = f.path.file_name().unwrap_or_default().as_bytes();
+            let added = match (&f.content, cli.add_ext) {
+                (Some(t), true) => ext::content_ext(base, t),
+                _ => None,
+            };
+            generated.push(added.is_some());
+            match added {
+                Some(e) => naming::with_ext(base, e),
+                None => base.to_vec(),
+            }
+        })
+        .collect();
+    let pairs: Vec<(&[u8], &[u8])> = res
+        .files
+        .iter()
+        .zip(&bases)
+        .map(|(f, base)| (f.rel.as_os_str().as_bytes(), base.as_slice()))
+        .collect();
+    let names = naming::assign(&pairs, &generated, tree.fold_case(), cli.names);
+    let ext_added = generated.iter().filter(|&&g| g).count();
+    drop(pairs);
+    drop(bases);
+    let renamed = names
+        .iter()
+        .zip(&res.files)
+        .filter(|(n, f)| n.as_slice() != f.path.file_name().unwrap_or_default().as_bytes())
+        .count();
+    let files = names.len();
+    for (n, found) in names.into_iter().zip(std::mem::take(&mut res.files)) {
+        tree.add(tree::ROOT, OsString::from_vec(n), tree::Kind::File(found));
+    }
+    Ok((res, files, renamed, ext_added))
 }
 
 /// Never write anything into the evidence.
@@ -522,12 +634,13 @@ fn describe(config: &Config) -> String {
 
 fn mount(
     tree: tree::Tree,
+    store: Option<store::Store>,
     mountpoint: &Path,
     config: &Config,
     signals: std::sync::mpsc::Receiver<()>,
 ) -> Result<(), Box<dyn Error>> {
     let described = describe(config);
-    let fs = FlatFs::new(tree);
+    let fs = FlatFs::new(tree, store);
     let session = match fuser::spawn_mount(fs, mountpoint, config) {
         Ok(s) => s,
         Err(e) => {

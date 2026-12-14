@@ -69,8 +69,34 @@ pub fn write(
     let mut db = Connection::open(path)?;
     // Written once, from scratch: no journal needed while filling it.
     db.execute_batch("PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF;")?;
+    write_into(&mut db, None, rows, status, scan, unpack)
+}
+
+/// Write the index into an open database. With `store_root`, the database
+/// is the SQLite store, and the files of its `files` table, found below
+/// that source directory, are added as nodes first.
+pub fn write_into(
+    db: &mut Connection,
+    store_root: Option<&Path>,
+    rows: impl Iterator<Item = Row>,
+    status: &Status,
+    scan: &[ScanError],
+    unpack: &[Problem],
+) -> rusqlite::Result<()> {
     db.execute_batch(SCHEMA)?;
     let tx = db.transaction()?;
+    if let Some(root) = store_root {
+        // names and paths as TEXT; SQLite keeps their bytes as they are
+        tx.execute(
+            "INSERT INTO nodes (id, parent, name, path, kind, original_path, size, mode, uid, \
+             gid, mtime, mtime_ns, ctime, ctime_ns, dev, ino, nlink, content_type)
+             SELECT ?1 + id, 1, CAST(name AS TEXT), CAST(name AS TEXT), 'file',
+                 CAST(?2 || '/' || CAST(rel AS TEXT) AS TEXT), size, mode, uid, gid, mtime,
+                 mtime_ns, ctime, ctime_ns, dev, ino, nlink, content_type
+             FROM files ORDER BY id",
+            params![crate::store::INO_BASE as i64, root.as_os_str().as_bytes()],
+        )?;
+    }
     {
         let mut run = tx.prepare("INSERT INTO run (key, value) VALUES (?1, ?2)")?;
         for (k, v) in status.fields() {
@@ -107,7 +133,7 @@ pub fn write(
                 s.map(|s| s.dev as i64),
                 s.map(|s| s.ino as i64),
                 s.map(|s| s.nlink as i64),
-                (!r.content_type.is_empty()).then_some(r.content_type),
+                (!r.content_type.is_empty()).then_some(&r.content_type),
                 r.offset.map(|o| o as i64),
                 (!r.detail.is_empty()).then_some(&r.detail),
                 r.link_target.as_deref().map(text),
@@ -163,7 +189,7 @@ mod tests {
                 ino: 4,
                 nlink: 1,
             }),
-            content_type: "image/png",
+            content_type: "image/png".into(),
             offset: None,
             detail: String::new(),
             link_target: None,

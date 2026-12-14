@@ -236,6 +236,19 @@ sqlite3 ~/case/manifest.tsv.sqlite \
   "SELECT path, detail FROM nodes WHERE kind = 'part' AND detail LIKE '%Linux%'"
 ```
 
+### Large trees: `--store sqlite`
+
+By default the list of files and their names are kept in memory, about
+1.2 KiB per file (200,000 files: 230 MiB). With `--store sqlite` they are
+kept in the index file instead (so it needs `--index` or `--manifest`): the
+scan writes them there as it goes, names are assigned with SQL, and the
+mounted view looks files up in the database. Memory then hardly grows with
+the number of files (200,000 files: 53 MiB), at the cost of time (12 s
+instead of 2.4 s for those 200,000) and slower first lookups in the view.
+Names, the manifest and the view are the same in both modes; only the
+directories `--unpack` makes stay in memory. In the index, the store adds a
+`files` table, and the files' `id` in `nodes` starts at 2^40.
+
 ## Completeness and errors
 
 A directory that cannot be read, an entry without metadata, a subdirectory

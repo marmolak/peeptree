@@ -1,7 +1,9 @@
 //! The read-only FUSE filesystem over a [`Tree`]: the flat root with every
 //! file, and the virtual directories made by --unpack.
 
-use crate::tree::{Data, FsMeta, Kind, Tree};
+use crate::stat::Stat;
+use crate::store::{self, Store, INO_BASE};
+use crate::tree::{Data, FsMeta, Kind, Tree, ROOT};
 use crate::walk::Found;
 use fuser::{
     AccessFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -10,10 +12,9 @@ use fuser::{
 };
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,15 +42,19 @@ impl Open {
 
 pub struct FlatFs {
     tree: Tree,
+    /// The files of the root, with --store sqlite; their inodes start at
+    /// store::INO_BASE.
+    store: Option<Store>,
     handles: Mutex<HashMap<u64, Arc<Open>>>,
     next_fh: AtomicU64,
     mounted_at: SystemTime,
 }
 
 impl FlatFs {
-    pub fn new(tree: Tree) -> Self {
+    pub fn new(tree: Tree, store: Option<Store>) -> Self {
         Self {
             tree,
+            store,
             handles: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
             mounted_at: SystemTime::now(),
@@ -123,6 +128,77 @@ impl FlatFs {
         }
     }
 
+    /// A file of the SQLite store, by inode.
+    fn stored(&self, ino: INodeNo) -> Option<store::Entry> {
+        let id = ino.0.checked_sub(INO_BASE)?;
+        self.store.as_ref()?.get(id)
+    }
+
+    fn stored_attr(e: &store::Entry) -> FileAttr {
+        file_attr(INodeNo(INO_BASE + e.id), &e.found.meta, e.found.meta.len())
+    }
+
+    fn stored_xattrs(e: &store::Entry) -> Vec<(&'static str, Vec<u8>)> {
+        let mut out = vec![(
+            "user.peeptree.source",
+            e.found.path.as_os_str().as_bytes().to_vec(),
+        )];
+        if let Some(t) = &e.content_type {
+            out.push(("user.peeptree.content_type", t.clone().into_bytes()));
+        }
+        out
+    }
+
+    /// The root's listing with a store: ".", "..", the directories made by
+    /// --unpack, then the store's files. The offset of a store file is
+    /// INO_BASE + its id, so listing goes on from there.
+    fn readdir_root_with_store(&self, store: &Store, offset: u64, mut reply: ReplyDirectory) {
+        let Kind::Dir { children, .. } = &self.tree.nodes[ROOT].kind else {
+            unreachable!()
+        };
+        let head = children.len() as u64 + 2;
+        if offset < head {
+            for pos in offset..head {
+                let next = pos + 1;
+                let full = match pos {
+                    0 => reply.add(ino_of(ROOT), next, FileType::Directory, "."),
+                    1 => reply.add(ino_of(ROOT), next, FileType::Directory, ".."),
+                    _ => {
+                        let child = children[pos as usize - 2];
+                        reply.add(
+                            ino_of(child),
+                            next,
+                            FileType::Directory,
+                            &self.tree.nodes[child].name,
+                        )
+                    }
+                };
+                if full {
+                    return reply.ok();
+                }
+            }
+        }
+        let mut after = offset.saturating_sub(INO_BASE);
+        loop {
+            let batch = store.list(after, 1024);
+            if batch.is_empty() {
+                break;
+            }
+            for (id, name) in batch {
+                if reply.add(
+                    INodeNo(INO_BASE + id),
+                    INO_BASE + id,
+                    FileType::RegularFile,
+                    &name,
+                ) {
+                    return reply.ok();
+                }
+                after = id;
+            }
+        }
+        reply.ok();
+    }
+
     fn idx(&self, ino: INodeNo) -> Option<usize> {
         let i = ino.0.checked_sub(1)? as usize;
         (i < self.tree.nodes.len()).then_some(i)
@@ -156,7 +232,7 @@ impl FlatFs {
 
     /// The root has the mount's time and owner; an .unpacked directory those
     /// of the file it unpacks.
-    fn dir_attr(&self, ino: INodeNo, like: Option<&Metadata>) -> FileAttr {
+    fn dir_attr(&self, ino: INodeNo, like: Option<&Stat>) -> FileAttr {
         let (time, uid, gid) = match like {
             Some(m) => (ts(m.mtime(), m.mtime_nsec()), m.uid(), m.gid()),
             None => (self.mounted_at, unsafe { libc::getuid() }, unsafe {
@@ -245,7 +321,7 @@ fn fs_attr(ino: INodeNo, m: &FsMeta, size: u64, kind: FileType) -> FileAttr {
 }
 
 /// Attributes of a file shown with `size` bytes of the original `m`.
-fn file_attr(ino: INodeNo, m: &Metadata, size: u64) -> FileAttr {
+fn file_attr(ino: INodeNo, m: &Stat, size: u64) -> FileAttr {
     let mtime = ts(m.mtime(), m.mtime_nsec());
     FileAttr {
         ino,
@@ -271,14 +347,7 @@ fn file_attr(ino: INodeNo, m: &Metadata, size: u64) -> FileAttr {
 /// Open the original read-only and make sure it is still the file we scanned.
 fn open_verified(f: &Found) -> io::Result<File> {
     let file = crate::ro::open_readonly(&f.path)?;
-    let now = file.metadata()?;
-    let then = &f.meta;
-    let same = now.dev() == then.dev()
-        && now.ino() == then.ino()
-        && now.len() == then.len()
-        && (now.mtime(), now.mtime_nsec()) == (then.mtime(), then.mtime_nsec())
-        && (now.ctime(), now.ctime_nsec()) == (then.ctime(), then.ctime_nsec());
-    if !same {
+    if !f.meta.same_file(&file.metadata()?) {
         eprintln!(
             "peeptree: {} changed since the scan, refusing to serve it",
             f.path.display()
@@ -286,6 +355,21 @@ fn open_verified(f: &Found) -> io::Result<File> {
         return Err(io::Error::from_raw_os_error(libc::ESTALE));
     }
     Ok(file)
+}
+
+impl FlatFs {
+    /// Open `len` bytes at `base` of a source file and hand out a handle.
+    fn open_file(&self, found: &Found, base: u64, len: u64, reply: ReplyOpen) {
+        match open_verified(found) {
+            Ok(file) => {
+                let fh = self.next_fh.fetch_add(1, Relaxed);
+                let open = Arc::new(Open { file, base, len });
+                self.handles.lock().unwrap().insert(fh, open);
+                reply.opened(FileHandle(fh), FopenFlags::empty());
+            }
+            Err(e) => reply.error(Errno::from(e)),
+        }
+    }
 }
 
 impl Filesystem for FlatFs {
@@ -305,14 +389,23 @@ impl Filesystem for FlatFs {
         };
         match self.tree.child(parent, name.as_bytes()) {
             Some(i) => reply.entry(&TTL, &self.attr(i), Generation(0)),
-            None => reply.error(Errno::ENOENT),
+            None => match (parent, &self.store) {
+                (ROOT, Some(store)) => match store.lookup(name.as_bytes()) {
+                    Some(e) => reply.entry(&TTL, &Self::stored_attr(&e), Generation(0)),
+                    None => reply.error(Errno::ENOENT),
+                },
+                _ => reply.error(Errno::ENOENT),
+            },
         }
     }
 
     fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
         match self.idx(ino) {
             Some(i) => reply.attr(&TTL, &self.attr(i)),
-            None => reply.error(Errno::ENOENT),
+            None => match self.stored(ino) {
+                Some(e) => reply.attr(&TTL, &Self::stored_attr(&e)),
+                None => reply.error(Errno::ENOENT),
+            },
         }
     }
 
@@ -328,6 +421,7 @@ impl Filesystem for FlatFs {
         match self.idx(ino).map(|i| &self.tree.nodes[i].kind) {
             Some(Kind::Dir { .. }) => reply.opened(FileHandle(0), FopenFlags::empty()),
             Some(_) => reply.error(Errno::ENOTDIR),
+            None if self.stored(ino).is_some() => reply.error(Errno::ENOTDIR),
             None => reply.error(Errno::ENOENT),
         }
     }
@@ -343,6 +437,9 @@ impl Filesystem for FlatFs {
         let Some(idx) = self.idx(ino) else {
             return reply.error(Errno::ENOENT);
         };
+        if let (ROOT, Some(store)) = (idx, &self.store) {
+            return self.readdir_root_with_store(store, offset, reply);
+        }
         let Kind::Dir { children, .. } = &self.tree.nodes[idx].kind else {
             return reply.error(Errno::ENOTDIR);
         };
@@ -378,27 +475,22 @@ impl Filesystem for FlatFs {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        let Some(idx) = self.idx(ino) else {
-            return reply.error(Errno::ENOENT);
-        };
         if !matches!(flags.acc_mode(), OpenAccMode::O_RDONLY) {
             return reply.error(Errno::EROFS);
         }
+        let Some(idx) = self.idx(ino) else {
+            return match self.stored(ino) {
+                Some(e) => self.open_file(&e.found, 0, e.found.meta.len(), reply),
+                None => reply.error(Errno::ENOENT),
+            };
+        };
         let (found, base, len) = match self.tree.data(idx) {
             None => return reply.error(Errno::EISDIR),
             // In memory: read straight from the tree, no handle needed.
             Some(Data::Mem(_)) => return reply.opened(FileHandle(0), FopenFlags::empty()),
             Some(Data::File { found, offset, len }) => (found, offset, len),
         };
-        match open_verified(found) {
-            Ok(file) => {
-                let fh = self.next_fh.fetch_add(1, Relaxed);
-                let open = Arc::new(Open { file, base, len });
-                self.handles.lock().unwrap().insert(fh, open);
-                reply.opened(FileHandle(fh), FopenFlags::empty());
-            }
-            Err(e) => reply.error(Errno::from(e)),
-        }
+        self.open_file(found, base, len, reply)
     }
 
     fn read(
@@ -443,7 +535,7 @@ impl Filesystem for FlatFs {
     }
 
     fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
-        if self.idx(ino).is_none() {
+        if self.idx(ino).is_none() && self.stored(ino).is_none() {
             reply.error(Errno::ENOENT)
         } else if mask.contains(AccessFlags::W_OK) {
             reply.error(Errno::EROFS)
@@ -453,10 +545,11 @@ impl Filesystem for FlatFs {
     }
 
     fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        let Some(idx) = self.idx(ino) else {
-            return reply.error(Errno::ENOENT);
+        let attrs = match (self.idx(ino), self.stored(ino)) {
+            (Some(idx), _) => self.xattrs(idx),
+            (None, Some(e)) => Self::stored_xattrs(&e),
+            (None, None) => return reply.error(Errno::ENOENT),
         };
-        let attrs = self.xattrs(idx);
         let Some((_, value)) = attrs.iter().find(|(n, _)| n.as_bytes() == name.as_bytes()) else {
             return reply.error(Errno::NO_XATTR);
         };
@@ -464,11 +557,13 @@ impl Filesystem for FlatFs {
     }
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        let Some(idx) = self.idx(ino) else {
-            return reply.error(Errno::ENOENT);
+        let attrs = match (self.idx(ino), self.stored(ino)) {
+            (Some(idx), _) => self.xattrs(idx),
+            (None, Some(e)) => Self::stored_xattrs(&e),
+            (None, None) => return reply.error(Errno::ENOENT),
         };
         let mut names = Vec::new();
-        for (n, _) in self.xattrs(idx) {
+        for (n, _) in attrs {
             names.extend_from_slice(n.as_bytes());
             names.push(0);
         }
@@ -476,7 +571,8 @@ impl Filesystem for FlatFs {
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        let files = self.tree.nodes.len() as u64;
+        let stored = self.store.as_ref().map_or(0, |s| s.counts().0);
+        let files = self.tree.nodes.len() as u64 + stored;
         reply.statfs(0, 0, 0, files, 0, 4096, 255, 4096);
     }
 }
@@ -484,7 +580,6 @@ impl Filesystem for FlatFs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree::ROOT;
 
     #[test]
     fn reads_stay_inside_the_part() {
@@ -513,7 +608,7 @@ mod tests {
 
     #[test]
     fn root_is_inode_one() {
-        let fs = FlatFs::new(Tree::new(false));
+        let fs = FlatFs::new(Tree::new(false), None);
         assert_eq!(fs.idx(INodeNo(1)), Some(ROOT));
         assert_eq!(fs.idx(INodeNo(0)), None);
         assert_eq!(fs.idx(INodeNo(2)), None);

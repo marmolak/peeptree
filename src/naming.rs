@@ -112,7 +112,39 @@ fn dirs(rel: &[u8]) -> Vec<&[u8]> {
     parts
 }
 
-type Candidate = fn(&[u8], &[u8]) -> Option<Vec<u8>>;
+/// A way to name a file from its relative path and basename.
+pub type Candidate = fn(&[u8], &[u8]) -> Option<Vec<u8>>;
+
+/// The levels names are tried at, in order, each with whether only files
+/// with their real basename take part (see `assign`). Shared with the
+/// SQLite store, which must name files exactly the same way.
+pub fn passes(mode: NameMode, any_generated: bool) -> Vec<(Candidate, bool)> {
+    let levels: &[Candidate] = match mode {
+        NameMode::Hash => &[by_basename],
+        NameMode::Parent => &[by_basename, by_parent],
+        NameMode::Path => &[by_path],
+    };
+    let mut passes: Vec<(Candidate, bool)> = Vec::new();
+    if mode != NameMode::Path && any_generated {
+        passes.push((by_basename, true));
+    }
+    passes.extend(levels.iter().map(|&level| (level, false)));
+    passes
+}
+
+/// Names for a file no level could name, in the order they are tried:
+/// `best` with a tag from the hash of its relative path.
+pub fn tag_attempts<'a>(rel: &[u8], best: &'a [u8]) -> impl Iterator<Item = Vec<u8>> + 'a {
+    let h = fnv1a64(rel);
+    (0u64..).map(move |attempt| {
+        let tag = match attempt {
+            0 => format!("{:08x}", h >> 32),
+            1 => format!("{h:016x}"),
+            n => format!("{h:016x}-{}", n - 1),
+        };
+        tagged(best, &tag)
+    })
+}
 
 fn by_basename(_rel: &[u8], base: &[u8]) -> Option<Vec<u8>> {
     Some(base.to_vec())
@@ -152,18 +184,8 @@ pub fn assign(
     fold_case: bool,
     mode: NameMode,
 ) -> Vec<Vec<u8>> {
-    let levels: &[Candidate] = match mode {
-        NameMode::Hash => &[by_basename],
-        NameMode::Parent => &[by_basename, by_parent],
-        NameMode::Path => &[by_path],
-    };
     let is_generated = |i: usize| generated.get(i).copied().unwrap_or(false);
-    // (candidate, only for files with their real basename)
-    let mut passes: Vec<(Candidate, bool)> = Vec::new();
-    if mode != NameMode::Path && generated.iter().any(|&g| g) {
-        passes.push((by_basename, true));
-    }
-    passes.extend(levels.iter().map(|&level| (level, false)));
+    let passes = passes(mode, generated.iter().any(|&g| g));
     let n = files.len();
     let mut out: Vec<Option<Vec<u8>>> = vec![None; n];
     let mut used: HashSet<Vec<u8>> = HashSet::with_capacity(n);
@@ -197,14 +219,7 @@ pub fn assign(
         if out[i].is_some() {
             continue;
         }
-        let h = fnv1a64(rel);
-        for attempt in 0u64.. {
-            let tag = match attempt {
-                0 => format!("{:08x}", h >> 32),
-                1 => format!("{h:016x}"),
-                n => format!("{h:016x}-{}", n - 1),
-            };
-            let cand = tagged(&best[i], &tag);
+        for cand in tag_attempts(rel, &best[i]) {
             if used.insert(fold(&cand, fold_case)) {
                 out[i] = Some(cand);
                 break;

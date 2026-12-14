@@ -6,7 +6,6 @@ use crate::walk::ScanError;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 
 /// Escape so every value is one printable TSV cell; raw bytes become \xNN.
 pub fn escape(bytes: &[u8]) -> String {
@@ -63,7 +62,7 @@ pub struct Row {
     /// Of the source file the data comes from; None for entries of an
     /// image and for directories.
     pub stat: Option<SourceStat>,
-    pub content_type: &'static str,
+    pub content_type: String,
     /// Offset in the data a part was cut from.
     pub offset: Option<u64>,
     pub detail: String,
@@ -98,12 +97,12 @@ pub fn tree_rows(tree: &Tree) -> impl Iterator<Item = Row> + '_ {
             let f = tree.source(idx);
             let mut detail = String::new();
             let mut offset = None;
-            let mut content_type = "";
+            let mut content_type = String::new();
             let mut link_target = None;
             let kind = match &node.kind {
                 Kind::Dir { .. } => "dir",
                 Kind::File(found) => {
-                    content_type = found.content.map_or("", |t| t.mime_type());
+                    content_type = found.content.map_or("", |t| t.mime_type()).into();
                     "file"
                 }
                 Kind::Slice {
@@ -121,7 +120,7 @@ pub fn tree_rows(tree: &Tree) -> impl Iterator<Item = Row> + '_ {
                 }
                 Kind::Note { text, .. } => {
                     detail.push_str(text.trim_end());
-                    content_type = "text/plain";
+                    content_type = "text/plain".into();
                     "note"
                 }
                 Kind::FsFile { .. } => "image_file",

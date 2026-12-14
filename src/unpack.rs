@@ -12,9 +12,9 @@ use crate::walk::Found;
 use crate::{cpio, fit, image, squashfs, tarball, ubi};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -156,11 +156,8 @@ pub struct Stats {
 /// Read the whole file, refusing to go on if it changed since the scan.
 fn read_all(found: &Found) -> io::Result<Vec<u8>> {
     let file = crate::ro::open_readonly(&found.path)?;
-    let now = file.metadata()?;
     let then = &found.meta;
-    if (now.dev(), now.ino(), now.len()) != (then.dev(), then.ino(), then.len())
-        || (now.mtime(), now.mtime_nsec()) != (then.mtime(), then.mtime_nsec())
-    {
+    if !then.same_file(&file.metadata()?) {
         return Err(io::Error::other("changed since the scan"));
     }
     let mut data = Vec::with_capacity(then.len() as usize);
@@ -913,85 +910,121 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
     }
 }
 
-/// Scan every file in the root that is not larger than `max_size` and add
-/// what is found to the tree; decompressed data may take `mem_limit` bytes
-/// in all. What could not be shown in full is in `Stats::problems`.
-pub fn unpack(tree: &mut Tree, max_size: u64, mem_limit: u64) -> Stats {
-    let mut stats = Stats::default();
-    let candidates: Vec<usize> = match &tree.nodes[ROOT].kind {
-        Kind::Dir { children, .. } => children.clone(),
-        _ => unreachable!(),
-    };
-    let mut todo = Vec::new();
-    for idx in candidates {
-        if let Kind::File(f) = &tree.nodes[idx].kind {
-            match f.meta.len() {
+/// A file to scan: its node in the tree if it has one (the memory store),
+/// otherwise its name in the view (the SQLite store; it gets a detached node
+/// only if something is found in it).
+pub struct Candidate {
+    pub node: Option<usize>,
+    pub name: OsString,
+    pub found: Found,
+}
+
+/// Scans files batch by batch and adds what is found to the tree.
+pub struct Unpacker {
+    binwalk: binwalk::Binwalk,
+    budget: Budget,
+    pool: rayon::ThreadPool,
+    max_size: u64,
+    pub stats: Stats,
+}
+
+impl Unpacker {
+    /// Files larger than `max_size` are not scanned; decompressed data may
+    /// take `mem_limit` bytes in all.
+    pub fn new(max_size: u64, mem_limit: u64) -> Self {
+        Unpacker {
+            binwalk: binwalk::Binwalk::new(),
+            budget: Budget {
+                left: AtomicU64::new(mem_limit),
+                per_stream: max_size,
+            },
+            // Each scan holds a whole file in memory; a few at a time is plenty.
+            pool: rayon::ThreadPoolBuilder::new()
+                .num_threads(rayon::current_num_threads().min(4))
+                .build()
+                .expect("thread pool"),
+            max_size,
+            stats: Stats::default(),
+        }
+    }
+
+    /// Scan `items`, given in view order (so new names are deterministic).
+    /// `root_taken` says whether a name is used in the root by a file the
+    /// tree does not hold (the SQLite store).
+    pub fn batch(
+        &mut self,
+        tree: &mut Tree,
+        items: Vec<Candidate>,
+        root_taken: &dyn Fn(&[u8]) -> bool,
+    ) {
+        let stats = &mut self.stats;
+        let mut todo = Vec::new();
+        for c in items {
+            match c.found.meta.len() {
                 0 => {}
-                n if n > max_size => {
+                n if n > self.max_size => {
                     stats.too_large += 1;
-                    let msg = format!(
-                        "not scanned by --unpack: {n} bytes, larger than --unpack-max-mib ({} MiB)",
-                        max_size >> 20
-                    );
-                    problem(tree, &mut stats, idx, None, true, msg);
+                    stats.problems.push(Problem {
+                        path: c.name.as_bytes().to_vec(),
+                        source: c.found.path.clone(),
+                        limit: true,
+                        message: format!(
+                            "not scanned by --unpack: {n} bytes, larger than --unpack-max-mib \
+                             ({} MiB)",
+                            self.max_size >> 20
+                        ),
+                    });
                 }
-                _ => todo.push(idx),
+                _ => todo.push(c),
+            }
+        }
+        stats.scanned += todo.len() as u64;
+        let (bw, budget) = (&self.binwalk, &self.budget);
+        let results: Vec<io::Result<Vec<PartTree>>> = self.pool.install(|| {
+            todo.par_iter()
+                .map(|c| read_all(&c.found).map(|data| analyze(bw, &data, 0, budget)))
+                .collect()
+        });
+        for (c, result) in todo.into_iter().zip(results) {
+            let parts = match result {
+                Ok(p) if p.is_empty() => continue,
+                Ok(p) => Ok(p),
+                Err(e) => Err(e),
+            };
+            let idx = match c.node {
+                Some(idx) => idx,
+                None => tree.add_detached(c.name, Kind::File(c.found)),
+            };
+            let dir = add_root_dir(tree, idx, root_taken);
+            match parts {
+                Ok(parts) => {
+                    stats.containers += 1;
+                    attach(tree, dir, idx, parts, stats);
+                }
+                Err(e) => {
+                    // Say so in the view too, where the parts would have been.
+                    let msg = format!("cannot be read for --unpack: {e}");
+                    problem(tree, stats, idx, None, false, msg.clone());
+                    tree.add(
+                        dir,
+                        ERROR_NOTE.into(),
+                        Kind::Note {
+                            container: idx,
+                            text: format!("{msg}\n"),
+                        },
+                    );
+                }
             }
         }
     }
-    stats.scanned = todo.len() as u64;
+}
 
-    let binwalk = binwalk::Binwalk::new();
-    let budget = Budget {
-        left: AtomicU64::new(mem_limit),
-        per_stream: max_size,
-    };
-    // Each scan holds a whole file in memory; a few at a time is plenty.
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(rayon::current_num_threads().min(4))
-        .build()
-        .expect("thread pool");
-    let tree_ref = &*tree;
-    let mut found: HashMap<usize, io::Result<Vec<PartTree>>> = pool.install(|| {
-        todo.par_iter()
-            .map(|&idx| {
-                let Kind::File(f) = &tree_ref.nodes[idx].kind else {
-                    unreachable!()
-                };
-                (
-                    idx,
-                    read_all(f).map(|data| analyze(&binwalk, &data, 0, &budget)),
-                )
-            })
-            .collect()
-    });
-
-    // In tree order, so the names of the new directories are deterministic.
-    for idx in todo {
-        let parts = match found.remove(&idx).expect("scanned") {
-            Ok(p) if p.is_empty() => continue,
-            Ok(p) => p,
-            Err(e) => {
-                // Say so in the view too, where the parts would have been.
-                let msg = format!("cannot be read for --unpack: {e}");
-                problem(tree, &mut stats, idx, None, false, msg.clone());
-                let dir = add_dir(tree, ROOT, idx);
-                tree.add(
-                    dir,
-                    ERROR_NOTE.into(),
-                    Kind::Note {
-                        container: idx,
-                        text: format!("{msg}\n"),
-                    },
-                );
-                continue;
-            }
-        };
-        let dir = add_dir(tree, ROOT, idx);
-        stats.containers += 1;
-        attach(tree, dir, idx, parts, &mut stats);
-    }
-    stats
+/// The `.unpacked` directory of a file in the root.
+fn add_root_dir(tree: &mut Tree, of: usize, root_taken: &dyn Fn(&[u8]) -> bool) -> usize {
+    let mut wanted = tree.nodes[of].name.as_bytes().to_vec();
+    wanted.extend_from_slice(b".unpacked");
+    let dir_name = tree.free_name_with(ROOT, &wanted, root_taken);
+    tree.add(ROOT, dir_name, new_dir(of, None))
 }
 
 #[cfg(test)]

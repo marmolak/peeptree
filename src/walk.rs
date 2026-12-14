@@ -2,7 +2,8 @@
 
 use crate::filter::{self, ExtFilter, MatchMode};
 use crate::guard::AtimeGuard;
-use std::fs::{self, Metadata};
+use crate::stat::Stat;
+use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -10,13 +11,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
 
+#[derive(Clone)]
 pub struct Found {
     /// Absolute path of the original file.
     pub path: PathBuf,
     /// Path relative to the scanned root.
     pub rel: PathBuf,
     /// lstat snapshot taken during the scan.
-    pub meta: Metadata,
+    pub meta: Stat,
     /// Type recognised from the content (only when matching by content or
     /// with --add-ext).
     pub content: Option<infer::Type>,
@@ -54,6 +56,8 @@ struct Ctx<'a> {
     add_ext: bool,
     guard: &'a AtimeGuard,
     files: Mutex<Vec<Found>>,
+    /// Where found files go instead of `files` (the SQLite store).
+    sink: Option<&'a (dyn Fn(Vec<Found>) + Sync)>,
     errors: Mutex<Vec<ScanError>>,
     dirs: AtomicU64,
     symlinks: AtomicU64,
@@ -79,6 +83,7 @@ pub fn walk(
     mode: MatchMode,
     add_ext: bool,
     guard: &AtimeGuard,
+    sink: Option<&(dyn Fn(Vec<Found>) + Sync)>,
 ) -> io::Result<WalkResult> {
     let root_meta = fs::symlink_metadata(root)?;
     if !root_meta.is_dir() {
@@ -97,6 +102,7 @@ pub fn walk(
         add_ext,
         guard,
         files: Mutex::new(Vec::new()),
+        sink,
         errors: Mutex::new(Vec::new()),
         dirs: AtomicU64::new(0),
         symlinks: AtomicU64::new(0),
@@ -199,7 +205,7 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
             local.push(Found {
                 path,
                 rel,
-                meta,
+                meta: Stat::from_metadata(&meta),
                 content,
             });
         } else if ft.is_symlink() {
@@ -210,7 +216,10 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
         }
     }
     if !local.is_empty() {
-        ctx.files.lock().unwrap().extend(local);
+        match ctx.sink {
+            Some(sink) => sink(local),
+            None => ctx.files.lock().unwrap().extend(local),
+        }
     }
 }
 

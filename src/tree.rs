@@ -117,8 +117,6 @@ impl Tree {
         }
     }
 
-    // only macOS tells the kernel about it
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn fold_case(&self) -> bool {
         self.fold_case
     }
@@ -150,7 +148,6 @@ impl Tree {
     /// Add a node that is in no directory: a source file that only serves
     /// as the container of parts, when the file itself is listed elsewhere
     /// (the SQLite store).
-    #[allow(dead_code)]
     pub fn add_detached(&mut self, name: OsString, kind: Kind) -> usize {
         let idx = self.nodes.len();
         self.nodes.push(Node {
@@ -174,9 +171,19 @@ impl Tree {
 
     /// `wanted`, or `wanted~2`, `wanted~3`, ... whichever is free in `parent`.
     pub fn free_name(&self, parent: usize, wanted: &[u8]) -> OsString {
+        self.free_name_with(parent, wanted, &|_| false)
+    }
+
+    /// As `free_name`, also avoiding names `taken` says are used elsewhere.
+    pub fn free_name_with(
+        &self,
+        parent: usize,
+        wanted: &[u8],
+        taken: &dyn Fn(&[u8]) -> bool,
+    ) -> OsString {
         let mut name = wanted.to_vec();
         let mut n = 1;
-        while self.child(parent, &name).is_some() {
+        while self.child(parent, &name).is_some() || taken(&name) {
             n += 1;
             name = wanted.to_vec();
             name.extend_from_slice(format!("~{n}").as_bytes());
