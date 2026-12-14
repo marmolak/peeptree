@@ -1,3 +1,5 @@
 /target/
 /dist/
 /peeptree-macos-arm64
+/result
+/result-*

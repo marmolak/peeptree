@@ -58,10 +58,18 @@ peeptree --manifest ~/case/manifest.tsv /mnt/ro ~/case/flat
 
 On macOS, attach the image read-only, for example `hdiutil attach -readonly -nobrowse image.dmg`.
 
-## Requirements and build
+## Supported platforms
 
-- **Linux:** Rust 1.85+. `fusermount3` (package `fuse3`) is needed at run time.
-- **macOS:** macOS 27 and macFUSE 5.5+ with its file system extension enabled (System Settings → General → Login Items & Extensions). The FSKit backend is used, no kext is needed. macFUSE is loaded at run time and is not needed to build.
+| | Minimum | Notes |
+|---|---|---|
+| macOS | **macOS 27** (Golden Gate), Apple Silicon | Required by the FSKit backend of fuser 0.20; binaries are built with `minos 27.0` and do not start on older macOS. macOS 27 no longer runs on Intel Macs, so there is no x86_64 macOS build. |
+| macFUSE | **5.5** | With its file system extension enabled (System Settings → General → Login Items & Extensions). The FSKit backend is used, so no kernel extension is needed. Older macFUSE versions fail to mount. |
+| Linux | kernel with FUSE, `fusermount3` (libfuse 3, package `fuse3`) | Release binaries are static (musl), for x86_64 and arm64. |
+| Rust (to build) | 1.85 | |
+
+macFUSE is loaded at run time and is not needed to build.
+
+## Build
 
 ```sh
 cargo test
@@ -70,14 +78,35 @@ cargo build --release
 
 ### Cross-building for macOS on Linux
 
-Needs `rustup target add aarch64-apple-darwin`, [Zig](https://ziglang.org) and `cargo install cargo-zigbuild`.
+Needs `rustup target add aarch64-apple-darwin`, [Zig](https://ziglang.org) and `cargo install cargo-zigbuild` (0.25 or newer: 0.23 ignores `MACOSX_DEPLOYMENT_TARGET=27.0` and links for macOS 15).
 
 ```sh
 cross/build-macos.sh                       # aarch64-apple-darwin
-cross/build-macos.sh x86_64-apple-darwin   # Intel Mac
 ```
 
 Nothing from macFUSE is linked at build time. `fuser` 0.20 loads its MFMount framework at run time.
+
+### Nix / NixOS
+
+`flake.nix` cross-builds every release target on a Linux host with a pinned
+toolchain: Rust from [rust-overlay](https://github.com/oxalica/rust-overlay),
+zig from nixpkgs and cargo-zigbuild 0.25. The macOS builds fail if the binary's
+minimum macOS is not 27.0.
+
+This repository uses SHA-256 object format, which Nix cannot read as a git
+repository (libgit2 does not support it, Nix 2.36 included). Refer to the flake
+as a plain directory with `path:$PWD` instead of `.`:
+
+```sh
+nix develop "path:$PWD"                              # shell for cargo test, cross/build-macos.sh, cross/release.sh
+nix build "path:$PWD#peeptree-aarch64-darwin"        # result/bin/peeptree (macOS arm64)
+nix build "path:$PWD#peeptree-x86_64-linux-musl"     # static Linux x86_64 (also the default package)
+nix build "path:$PWD#peeptree-aarch64-linux-musl"    # static Linux arm64
+nix build "path:$PWD#release"                        # release tarballs + SHA256SUMS in result/
+```
+
+With `path:` Nix copies the whole directory to the store, ignoring
+`.gitignore`, so run `cargo clean` first if `target/` is large.
 
 ### Release
 

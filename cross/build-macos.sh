@@ -1,6 +1,7 @@
 #!/bin/sh
 # Cross-build peeptree for macOS from Linux. Needs: rustup target
-# aarch64-apple-darwin (and/or x86_64-apple-darwin), zig, cargo-zigbuild.
+# aarch64-apple-darwin, zig, cargo-zigbuild 0.25+ (0.23 ignores
+# MACOSX_DEPLOYMENT_TARGET=27.0 and links for macOS 15).
 # fuser loads macFUSE's MFMount framework at run time, so nothing from
 # macFUSE is needed to build.
 set -eu
