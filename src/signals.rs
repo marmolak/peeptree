@@ -4,10 +4,27 @@
 //! the mask and only the dedicated `sigwait` thread ever sees them.
 
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::Mutex;
 
 static MOUNTED: AtomicBool = AtomicBool::new(false);
+
+/// Temporary files to delete if a signal ends the run before it is done.
+static TEMP_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Delete `path` if the run is interrupted (it holds case data).
+pub fn remove_on_interrupt(path: PathBuf) {
+    TEMP_FILES.lock().unwrap().push(path);
+}
+
+/// Delete the registered temporary files now.
+pub fn remove_temp_files() {
+    for p in TEMP_FILES.lock().unwrap().drain(..) {
+        let _ = std::fs::remove_file(&p);
+    }
+}
 
 /// Must be called before any other thread is started.
 pub fn install() -> io::Result<Receiver<()>> {
@@ -29,7 +46,8 @@ pub fn install() -> io::Result<Receiver<()>> {
             continue;
         }
         if !MOUNTED.load(SeqCst) {
-            // Still scanning: nothing to clean up, just stop.
+            // Still scanning: only temporary files to clean up.
+            remove_temp_files();
             eprintln!("peeptree: interrupted");
             std::process::exit(130);
         }

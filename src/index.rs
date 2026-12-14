@@ -195,6 +195,7 @@ mod tests {
             link_target: None,
         };
         let status = Status {
+            store: "memory".into(),
             source: b"/src".to_vec(),
             scan_errors: 0,
             unpack_errors: None,

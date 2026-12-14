@@ -235,6 +235,9 @@ pub fn write(
 
 /// How complete a run was: the first line of the manifest.
 pub struct Status {
+    /// Where the list of files was kept (only in the index, so that
+    /// manifests do not depend on it).
+    pub store: String,
     pub source: Vec<u8>,
     pub scan_errors: usize,
     /// None when --unpack was not used.
@@ -265,6 +268,7 @@ impl Status {
                 .into(),
             ),
             ("scan_errors", self.scan_errors.to_string()),
+            ("store", self.store.clone()),
         ];
         match self.unpack_errors {
             Some(n) => {

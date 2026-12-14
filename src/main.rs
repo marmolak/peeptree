@@ -35,6 +35,9 @@ use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum StoreMode {
+    /// memory, switching to sqlite when there are more files than
+    /// --store-threshold
+    Auto,
     /// everything in memory: fast, for up to a few million files
     Memory,
     /// the list of files and their names in the index (SQLite), little
@@ -112,10 +115,14 @@ struct Cli {
     /// Write the name -> original path mapping (TSV) to this new file
     #[arg(long, value_name = "FILE")]
     manifest: Option<PathBuf>,
-    /// Where the list of files is kept: in memory, or in the index file
-    /// (needs --index or --manifest)
-    #[arg(long, value_enum, default_value_t = StoreMode::Memory)]
+    /// Where the list of files is kept: in memory, or in SQLite (the index
+    /// file, or a temporary file deleted at the end)
+    #[arg(long, value_enum, default_value_t = StoreMode::Auto)]
     store: StoreMode,
+    /// With --store auto: how many files are kept in memory before moving
+    /// to SQLite (in memory a file takes about 1.2 KiB)
+    #[arg(long, value_name = "FILES", default_value_t = 1_000_000)]
+    store_threshold: usize,
     /// Write the manifest, the errors and the run's status as an SQLite
     /// database to this new file [default with --manifest: MANIFEST.sqlite]
     #[arg(long, value_name = "FILE")]
@@ -170,8 +177,18 @@ fn create_output(path: &Path, source: &Path) -> Result<File, Box<dyn Error>> {
         .map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
+/// Deletes the temporary files when run() ends, however it ends.
+struct RemoveTempFiles;
+
+impl Drop for RemoveTempFiles {
+    fn drop(&mut self) {
+        signals::remove_temp_files();
+    }
+}
+
 fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     let signals = signals::install()?;
+    let _cleanup = RemoveTempFiles;
     if let Some(n) = cli.threads {
         rayon::ThreadPoolBuilder::new()
             .num_threads(n)
@@ -233,56 +250,53 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         check_mountpoint(mp)?;
     }
 
-    let store_path = match cli.store {
-        StoreMode::Memory => None,
-        StoreMode::Sqlite => Some(index_path.clone().ok_or(
-            "--store sqlite keeps the files in the index: give --index FILE or --manifest FILE",
-        )?),
+    let threshold = match cli.store {
+        StoreMode::Memory => usize::MAX,
+        StoreMode::Sqlite => 0,
+        StoreMode::Auto => cli.store_threshold,
     };
 
     let t0 = Instant::now();
     let guard = guard::AtimeGuard::new(cli.allow_atime);
     let mut tree = tree::Tree::new(fold_case);
-    let (res, store, files, renamed, ext_added) = match &store_path {
-        None => {
-            let (res, files, renamed, ext_added) =
-                scan_to_memory(&cli, &source, ext_filter.as_ref(), &guard, &mut tree)?;
-            (res, None, files, renamed, ext_added)
+    let open_store = || store_file(index_path.as_deref(), &source);
+    let switch = Switch::new(threshold, &open_store, cli.add_ext);
+    let res = walk::walk(
+        &source,
+        cli.one_file_system,
+        ext_filter.as_ref(),
+        cli.match_mode,
+        cli.add_ext,
+        &guard,
+        Some(&|batch| switch.push(batch)),
+    );
+    let outcome = switch.finish();
+    let mut res = res?;
+    let (store, store_mode, files, renamed, ext_added) = match outcome {
+        Outcome::Memory(found) => {
+            let (files, renamed, ext_added) = name_in_memory(&cli, found, &mut tree);
+            (None, "memory".to_string(), files, renamed, ext_added)
         }
-        Some(path) => {
-            let db = store::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let (tx, writer) = store::writer(db, cli.add_ext);
-            let sink = |batch: Vec<walk::Found>| {
-                // if the writer failed, joining it below says why
-                let _ = tx.send(batch);
-            };
-            let res = walk::walk(
-                &source,
-                cli.one_file_system,
-                ext_filter.as_ref(),
-                cli.match_mode,
-                cli.add_ext,
-                &guard,
-                Some(&sink),
-            );
-            drop(tx);
-            let db = writer
-                .join()
-                .expect("index writer thread")
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            let res = res?;
+        Outcome::Sqlite { db, path, temp } => {
+            let db = db.map_err(|e| format!("{}: {e}", path.display()))?;
             let store = store::finish(db, source.clone(), fold_case, cli.names)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             let (files, renamed, ext_added) = store.counts();
+            let mode = if temp {
+                format!("sqlite (temporary {})", path.display())
+            } else {
+                format!("sqlite ({})", path.display())
+            };
             (
-                res,
                 Some(store),
+                mode,
                 files as usize,
                 renamed as usize,
                 ext_added as usize,
             )
         }
     };
+    res.files = Vec::new();
 
     for e in &res.errors {
         eprintln!("peeptree: {}: {}", e.path.display(), e.message);
@@ -410,6 +424,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     }
 
     let status = manifest::Status {
+        store: store_mode,
         source: source.as_os_str().as_bytes().to_vec(),
         scan_errors: res.errors.len(),
         unpack_errors: cli
@@ -479,36 +494,23 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     Ok(code)
 }
 
-/// Scan into memory and name the files there: the tree's root gets every
-/// file. Returns the scan's result (without the files), and how many files
-/// there are, are renamed, and got an extension from their content.
-fn scan_to_memory(
+/// Name the files found, in memory: the tree's root gets every file.
+/// Returns how many files there are, are renamed, and got an extension from
+/// their content.
+fn name_in_memory(
     cli: &Cli,
-    source: &Path,
-    ext_filter: Option<&filter::ExtFilter>,
-    guard: &guard::AtimeGuard,
+    mut found: Vec<walk::Found>,
     tree: &mut tree::Tree,
-) -> Result<(walk::WalkResult, usize, usize, usize), Box<dyn Error>> {
-    let mut res = walk::walk(
-        source,
-        cli.one_file_system,
-        ext_filter,
-        cli.match_mode,
-        cli.add_ext,
-        guard,
-        None,
-    )?;
-    res.files.par_sort_unstable_by(|a, b| {
+) -> (usize, usize, usize) {
+    found.par_sort_unstable_by(|a, b| {
         a.rel
             .as_os_str()
             .as_bytes()
             .cmp(b.rel.as_os_str().as_bytes())
     });
-
     // Basenames as shown, before collisions are resolved.
-    let mut generated = Vec::with_capacity(res.files.len());
-    let bases: Vec<Vec<u8>> = res
-        .files
+    let mut generated = Vec::with_capacity(found.len());
+    let bases: Vec<Vec<u8>> = found
         .iter()
         .map(|f| {
             let base = f.path.file_name().unwrap_or_default().as_bytes();
@@ -523,8 +525,7 @@ fn scan_to_memory(
             }
         })
         .collect();
-    let pairs: Vec<(&[u8], &[u8])> = res
-        .files
+    let pairs: Vec<(&[u8], &[u8])> = found
         .iter()
         .zip(&bases)
         .map(|(f, base)| (f.rel.as_os_str().as_bytes(), base.as_slice()))
@@ -535,14 +536,184 @@ fn scan_to_memory(
     drop(bases);
     let renamed = names
         .iter()
-        .zip(&res.files)
+        .zip(&found)
         .filter(|(n, f)| n.as_slice() != f.path.file_name().unwrap_or_default().as_bytes())
         .count();
     let files = names.len();
-    for (n, found) in names.into_iter().zip(std::mem::take(&mut res.files)) {
-        tree.add(tree::ROOT, OsString::from_vec(n), tree::Kind::File(found));
+    for (n, f) in names.into_iter().zip(found) {
+        tree.add(tree::ROOT, OsString::from_vec(n), tree::Kind::File(f));
     }
-    Ok((res, files, renamed, ext_added))
+    (files, renamed, ext_added)
+}
+
+/// Where the SQLite store goes: the index file (already made, empty), or a
+/// new temporary file: in $TMPDIR (per user on macOS), else /var/tmp on
+/// Linux (on disk; /tmp often is not), never inside the source.
+fn store_file(index: Option<&Path>, source: &Path) -> Result<(PathBuf, bool), String> {
+    if let Some(p) = index {
+        return Ok((p.to_path_buf(), false));
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(d) = std::env::var_os("TMPDIR").filter(|d| !d.is_empty()) {
+        dirs.push(PathBuf::from(d));
+    }
+    if cfg!(target_os = "linux") {
+        dirs.push(PathBuf::from("/var/tmp"));
+    } else {
+        dirs.push(std::env::temp_dir());
+    }
+    let mut last = String::from("no directory for temporary files");
+    for dir in dirs {
+        for attempt in 0..8u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos());
+            let name = format!(
+                "peeptree-{}-{:08x}{attempt}.sqlite",
+                std::process::id(),
+                nanos
+            );
+            let path = dir.join(name);
+            match create_output(&path, source) {
+                Ok(_) => {
+                    signals::remove_on_interrupt(path.clone());
+                    return Ok((path, true));
+                }
+                Err(e) => last = e.to_string(),
+            }
+        }
+    }
+    Err(last)
+}
+
+/// What the scan's files went into.
+enum Outcome {
+    Memory(Vec<walk::Found>),
+    Sqlite {
+        db: rusqlite::Result<rusqlite::Connection>,
+        path: PathBuf,
+        temp: bool,
+    },
+}
+
+enum SwitchState {
+    Memory {
+        files: Vec<walk::Found>,
+        /// the store could not be opened: stay in memory
+        failed: bool,
+    },
+    Sqlite {
+        tx: std::sync::mpsc::SyncSender<Vec<walk::Found>>,
+        writer: std::thread::JoinHandle<rusqlite::Result<rusqlite::Connection>>,
+        path: PathBuf,
+        temp: bool,
+    },
+}
+
+/// Takes the scan's batches: keeps them in memory until there are more than
+/// `threshold` files, then moves them to the SQLite store and sends the rest
+/// there. Names, the manifest and the view do not depend on which it was.
+struct Switch<'a> {
+    state: std::sync::Mutex<SwitchState>,
+    threshold: usize,
+    open: &'a (dyn Fn() -> Result<(PathBuf, bool), String> + Sync),
+    add_ext: bool,
+}
+
+impl<'a> Switch<'a> {
+    fn new(
+        threshold: usize,
+        open: &'a (dyn Fn() -> Result<(PathBuf, bool), String> + Sync),
+        add_ext: bool,
+    ) -> Self {
+        Switch {
+            state: std::sync::Mutex::new(SwitchState::Memory {
+                files: Vec::new(),
+                failed: false,
+            }),
+            threshold,
+            open,
+            add_ext,
+        }
+    }
+
+    fn push(&self, batch: Vec<walk::Found>) {
+        let mut st = self.state.lock().unwrap();
+        match &mut *st {
+            SwitchState::Sqlite { tx, .. } => {
+                // if the writer failed, finish() says why
+                let _ = tx.send(batch);
+            }
+            SwitchState::Memory { files, failed } => {
+                files.extend(batch);
+                if *failed || files.len() <= self.threshold {
+                    return;
+                }
+                let opened = (self.open)().and_then(|(path, temp)| {
+                    store::create(&path)
+                        .map(|db| (db, path.clone(), temp))
+                        .map_err(|e| format!("{}: {e}", path.display()))
+                });
+                match opened {
+                    Ok((db, path, temp)) => {
+                        if self.threshold > 0 {
+                            eprintln!(
+                                "peeptree: more than {} files: moving them to SQLite{}",
+                                self.threshold,
+                                if temp { " (temporary file)" } else { "" }
+                            );
+                        }
+                        if temp {
+                            eprintln!(
+                                "peeptree: temporary SQLite store {} (holds case data; deleted \
+                                 at the end)",
+                                path.display()
+                            );
+                        }
+                        let (tx, writer) = store::writer(db, self.add_ext);
+                        let mut held = std::mem::take(files);
+                        while !held.is_empty() {
+                            let rest = held.split_off(held.len().min(4096));
+                            let _ = tx.send(held);
+                            held = rest;
+                        }
+                        *st = SwitchState::Sqlite {
+                            tx,
+                            writer,
+                            path,
+                            temp,
+                        };
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "peeptree: WARNING: cannot open an SQLite store ({e}); keeping \
+                             everything in memory"
+                        );
+                        *failed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Outcome {
+        match self.state.into_inner().unwrap() {
+            SwitchState::Memory { files, .. } => Outcome::Memory(files),
+            SwitchState::Sqlite {
+                tx,
+                writer,
+                path,
+                temp,
+            } => {
+                drop(tx);
+                Outcome::Sqlite {
+                    db: writer.join().expect("index writer thread"),
+                    path,
+                    temp,
+                }
+            }
+        }
+    }
 }
 
 /// Never write anything into the evidence.

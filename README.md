@@ -236,18 +236,32 @@ sqlite3 ~/case/manifest.tsv.sqlite \
   "SELECT path, detail FROM nodes WHERE kind = 'part' AND detail LIKE '%Linux%'"
 ```
 
-### Large trees: `--store sqlite`
+### Large trees: where the list of files is kept
 
-By default the list of files and their names are kept in memory, about
-1.2 KiB per file (200,000 files: 230 MiB). With `--store sqlite` they are
-kept in the index file instead (so it needs `--index` or `--manifest`): the
-scan writes them there as it goes, names are assigned with SQL, and the
-mounted view looks files up in the database. Memory then hardly grows with
-the number of files (200,000 files: 53 MiB), at the cost of time (12 s
-instead of 2.4 s for those 200,000) and slower first lookups in the view.
-Names, the manifest and the view are the same in both modes; only the
-directories `--unpack` makes stay in memory. In the index, the store adds a
-`files` table, and the files' `id` in `nodes` starts at 2^40.
+The list of files and their names take memory, about 1.2 KiB per file
+(200,000 files: 230 MiB). `--store` says where they are kept:
+
+| `--store` | |
+|---|---|
+| `auto` (default) | in memory; when the scan finds more than `--store-threshold` files (default 1,000,000), they move to SQLite and the rest of the scan goes there |
+| `memory` | always in memory: the fastest |
+| `sqlite` | always in SQLite |
+
+In SQLite, memory hardly grows with the number of files (200,000 files:
+53 MiB) at the cost of time (12 s instead of 2.4 s for those 200,000) and
+slower first lookups in the view. Names, the manifest and the view are the
+same either way; which store was used is only recorded in the index (`run`
+table, key `store`) and on stderr. The directories `--unpack` makes always
+stay in memory.
+
+The SQLite store is the index file when there is one (`--index`, or
+`--manifest`); it then also has a `files` table, and the files' `id` in
+`nodes` starts at 2^40. Otherwise it is a temporary file, readable by you
+only: in `$TMPDIR` (on macOS a private per-user directory), else in
+`/var/tmp` on Linux (on disk; `/tmp` is often in memory), never inside the
+source. Its path is printed, and it is deleted when peeptree ends, also on
+Ctrl-C. It holds case data: should peeptree be killed (`kill -9`, a crash),
+delete `peeptree-*.sqlite` from that directory yourself.
 
 ## Completeness and errors
 
