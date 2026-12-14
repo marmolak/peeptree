@@ -802,6 +802,7 @@ dependencies = [
  "binwalk",
  "bzip2",
  "clap",
+ "crc32fast",
  "flate2",
  "fuser",
  "infer",

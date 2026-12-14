@@ -100,6 +100,20 @@ router.bin.unpacked/
   0x00619188.unknown.bin          28608 bytes not identified by binwalk
 ```
 
+A NAND firmware with UBI, TP-Link Archer AX53 v2:
+
+```
+ax53.bin.unpacked/
+  0x00000000.unknown.bin          TP-Link header
+  0x00001292.ubi                  UBI image, 2 volumes
+  0x00001292.ubi.unpacked/
+    vol0.kernel                   FIT image with the kernel
+    vol1.ubi_rootfs               the root file system volume
+    vol1.ubi_rootfs.unpacked/
+      0x00000000.squashfs
+      0x00000000.squashfs.unpacked/   etc/config/firewall, www/, ...
+```
+
 - A part is a byte range of the original, read straight from it: nothing is
   copied, extracted or written.
 - Part names are the offset in the original (hex, zero-padded so they sort),
@@ -154,6 +168,13 @@ router.bin.unpacked/
   Hard links get the data of the file they link to; directories an archive
   does not list are made for the files in them; paths with `..` are not
   shown. A damaged or cut-off archive shows what was read before the damage.
+- UBI images (NAND flash firmware, e.g. TP-Link Archer AX53 v2) are taken
+  apart into their volumes, shown as `volN.NAME` in `NAME.unpacked`: the
+  logical blocks of each volume are put back in order (the newest copy of a
+  block wins, blocks with a bad header CRC are skipped, blocks never written
+  read as 0xFF) and the result is scanned like decompressed data, so a
+  SquashFS root file system in a volume is opened too. UBIFS, a file system
+  on top of UBI, is not read; nor is JFFS2.
 - For all of these:
   - Files have the owner, permissions and modification time the image
     records (in the view without write and execute bits; the full mode is in

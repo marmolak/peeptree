@@ -9,7 +9,7 @@ use crate::decode;
 use crate::tree::FsMeta;
 use crate::tree::{Kind, Tree, ROOT};
 use crate::walk::Found;
-use crate::{cpio, image, squashfs, tarball};
+use crate::{cpio, image, squashfs, tarball, ubi};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -108,6 +108,8 @@ pub struct Stats {
     pub fs_renamed: u64,
     /// Images and archives that could not be read.
     pub images_failed: u64,
+    /// Volumes of UBI images.
+    pub ubi_volumes: u64,
     /// Files left out because they are larger than the limit.
     pub too_large: u64,
 }
@@ -161,7 +163,7 @@ pub fn parts(binwalk: &binwalk::Binwalk, data: &[u8]) -> Vec<Part> {
     let whole = parts.len() == 1 && parts[0].offset == 0 && parts[0].len == total;
     let opens = |name: &str| {
         decode::Method::for_signature(name).is_some()
-            || matches!(name, "squashfs" | "cpio" | "tarball")
+            || matches!(name, "squashfs" | "cpio" | "tarball" | "ubi")
     };
     if parts.is_empty() || (whole && !opens(&parts[0].name)) {
         return Vec::new();
@@ -218,6 +220,15 @@ pub struct PartTree {
     pub decoded: Option<Result<DecodedTree, String>>,
     /// The contents of a file system image or archive.
     pub image: Option<Result<image::Image, String>>,
+    /// The volumes of a UBI image, and what is found in them.
+    pub ubi: Option<Result<UbiTree, String>>,
+}
+
+pub struct UbiTree {
+    pub peb_size: usize,
+    pub skipped: usize,
+    pub omitted: Vec<String>,
+    pub volumes: Vec<(ubi::Volume, Vec<PartTree>)>,
 }
 
 pub struct DecodedTree {
@@ -294,10 +305,26 @@ fn analyze(bw: &binwalk::Binwalk, data: &[u8], depth: u32, budget: &Budget) -> V
                 "tarball" => Some(tarball::read(input, take)),
                 _ => None,
             };
+            let ubi = (part.name == "ubi" && depth < MAX_DEPTH).then(|| {
+                ubi::read(input, take).map(|u| UbiTree {
+                    peb_size: u.peb_size,
+                    skipped: u.skipped,
+                    omitted: u.omitted,
+                    volumes: u
+                        .volumes
+                        .into_iter()
+                        .map(|v| {
+                            let inner = analyze(bw, &v.data, depth + 1, budget);
+                            (v, inner)
+                        })
+                        .collect(),
+                })
+            });
             PartTree {
                 part,
                 decoded,
                 image,
+                ubi,
             }
         })
         .collect()
@@ -438,6 +465,85 @@ fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, st
     }
 }
 
+/// Show the volumes of the UBI image in node `slice` (in directory `dir`)
+/// as files `volN.NAME` in a `.unpacked` directory, and what was found in
+/// them next to them.
+fn attach_ubi(tree: &mut Tree, dir: usize, slice: usize, u: UbiTree, stats: &mut Stats) {
+    stats.images += 1;
+    if let Kind::Slice { description, .. } = &mut tree.nodes[slice].kind {
+        description.push_str(&format!(
+            "; read as UBI: {} volumes, erase block {} KiB, {} blocks skipped",
+            u.volumes.len(),
+            u.peb_size >> 10,
+            u.skipped
+        ));
+    }
+    let sub = add_dir(tree, dir, slice);
+    for (v, inner) in u.volumes {
+        stats.ubi_volumes += 1;
+        let safe: String = v
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || "_-.".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let wanted = if safe.is_empty() {
+            format!("vol{}", v.id)
+        } else {
+            format!("vol{}.{safe}", v.id)
+        };
+        let mut description = format!(
+            "UBI volume {} \"{}\", {}, {} blocks, {} bytes",
+            v.id,
+            v.name,
+            if v.dynamic { "dynamic" } else { "static" },
+            v.lebs,
+            v.data.len()
+        );
+        if v.missing > 0 {
+            description.push_str(&format!(
+                "; {} blocks were never written and read as 0xFF",
+                v.missing
+            ));
+        }
+        let name = tree.free_name(sub, wanted.as_bytes());
+        let blob = tree.add(
+            sub,
+            name,
+            Kind::Blob {
+                container: slice,
+                data: v.data,
+                description,
+            },
+        );
+        if !inner.is_empty() {
+            let inner_dir = add_dir(tree, sub, blob);
+            attach(tree, inner_dir, blob, inner, stats);
+        }
+    }
+    if !u.omitted.is_empty() {
+        let mut text = String::from("UBI volumes not shown:\n");
+        for o in u.omitted {
+            text.push_str(&o);
+            text.push('\n');
+        }
+        let name = tree.free_name(sub, NOT_SHOWN.as_bytes());
+        tree.add(
+            sub,
+            name,
+            Kind::Note {
+                container: slice,
+                text,
+            },
+        );
+    }
+}
+
 /// Note in an image's directory listing what is not shown as a file.
 pub const NOT_SHOWN: &str = "_not_shown.txt";
 
@@ -472,6 +578,24 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                 description: p.description,
             },
         );
+        match pt.ubi {
+            None => {}
+            Some(Err(e)) => {
+                stats.images_failed += 1;
+                let mut name = slice_name.as_bytes().to_vec();
+                name.extend_from_slice(b".unpack_error.txt");
+                let name = tree.free_name(dir, &name);
+                tree.add(
+                    dir,
+                    name,
+                    Kind::Note {
+                        container: slice,
+                        text: format!("could not read it as UBI: {e}\n"),
+                    },
+                );
+            }
+            Some(Ok(u)) => attach_ubi(tree, dir, slice, u, stats),
+        }
         match pt.image {
             None => {}
             Some(Err(e)) => {
