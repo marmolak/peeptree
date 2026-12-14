@@ -6,10 +6,12 @@ mod manifest;
 mod naming;
 mod ro;
 mod signals;
+mod tree;
+mod unpack;
 mod walk;
 
 use clap::{Parser, ValueEnum};
-use flatfs::{Entry, FlatFs};
+use flatfs::FlatFs;
 use fuser::{Config, MountOption, SessionACL};
 use rayon::slice::ParallelSliceMut;
 use std::error::Error;
@@ -60,6 +62,14 @@ struct Cli {
     /// first 8 KiB of every file
     #[arg(long)]
     add_ext: bool,
+    /// Look for embedded data (kernels, squashfs, compressed blobs, ...) in
+    /// every selected file with binwalk and show each part found in a
+    /// virtual NAME.unpacked directory. Reads every file in full
+    #[arg(long)]
+    unpack: bool,
+    /// Files larger than this are not scanned by --unpack (MiB)
+    #[arg(long, value_name = "MIB", default_value_t = 256)]
+    unpack_max_mib: u64,
     /// Print the extensions of each -t group and exit
     #[arg(long)]
     list_types: bool,
@@ -193,14 +203,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         .zip(&res.files)
         .filter(|(n, f)| n.as_slice() != f.path.file_name().unwrap_or_default().as_bytes())
         .count();
-    let entries: Vec<Entry> = names
-        .into_iter()
-        .zip(res.files)
-        .map(|(n, found)| Entry {
-            name: OsString::from_vec(n),
-            found,
-        })
-        .collect();
+    let files = names.len();
+    let mut tree = tree::Tree::new(fold_case);
+    for (n, found) in names.into_iter().zip(res.files) {
+        tree.add(tree::ROOT, OsString::from_vec(n), tree::Kind::File(found));
+    }
 
     for e in &res.errors {
         eprintln!("peeptree: {e}");
@@ -225,7 +232,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     eprintln!(
         "peeptree: {} files in {} dirs scanned in {:.2?}; {} differ from the original basename; \
          skipped {} symlinks, {} special files, {} other filesystems; {} errors",
-        entries.len(),
+        files,
         s.dirs,
         t0.elapsed(),
         renamed,
@@ -235,19 +242,39 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         res.errors.len()
     );
 
+    if cli.unpack {
+        let t1 = Instant::now();
+        let (u, errors) = unpack::unpack(&mut tree, cli.unpack_max_mib.saturating_mul(1 << 20));
+        for e in &errors {
+            eprintln!("peeptree: {e}");
+        }
+        eprintln!(
+            "peeptree: unpack: {} of {} scanned files contain embedded data, {} parts ({} not \
+             identified by binwalk), in {:.2?}; {} files larger than {} MiB not scanned; {} errors",
+            u.containers,
+            u.scanned,
+            u.parts,
+            u.gaps,
+            t1.elapsed(),
+            u.too_large,
+            cli.unpack_max_mib,
+            errors.len()
+        );
+    }
+
     if let (Some(path), Some(f)) = (&cli.manifest, manifest_file) {
-        manifest::write(BufWriter::new(f), &entries)?;
+        manifest::write(BufWriter::new(f), &tree)?;
         eprintln!("peeptree: manifest written to {}", path.display());
     }
 
     let Some(mountpoint) = cli.mountpoint.clone() else {
         if cli.manifest.is_none() {
-            manifest::write(BufWriter::new(std::io::stdout().lock()), &entries)?;
+            manifest::write(BufWriter::new(std::io::stdout().lock()), &tree)?;
         }
         return Ok(());
     };
     let config = mount_config(&cli, &source);
-    mount(entries, fold_case, &mountpoint, &config, signals)
+    mount(tree, &mountpoint, &config, signals)
 }
 
 /// Never write anything into the evidence.
@@ -338,14 +365,13 @@ fn describe(config: &Config) -> String {
 }
 
 fn mount(
-    entries: Vec<Entry>,
-    fold_case: bool,
+    tree: tree::Tree,
     mountpoint: &Path,
     config: &Config,
     signals: std::sync::mpsc::Receiver<()>,
 ) -> Result<(), Box<dyn Error>> {
     let described = describe(config);
-    let fs = FlatFs::new(entries, fold_case);
+    let fs = FlatFs::new(tree);
     let session = match fuser::spawn_mount(fs, mountpoint, config) {
         Ok(s) => s,
         Err(e) => {

@@ -75,6 +75,51 @@ peeptree -t images -m any --add-ext /src /mnt/flat
 - The summary says how many files got an extension; `content_type` in the manifest shows why.
 - Every file's first 8 KiB is read, so on a source that is neither `ro` nor `noatime` access times change (see `--allow-atime` below). Without `-t`/`-e` all files are read.
 
+## Unpacking firmware
+
+`--unpack` looks for data embedded in every selected file with
+[binwalk](https://github.com/ReFirmLabs/binwalk) (used as a library, no binwalk
+installation is needed) and shows each part it finds as a file of its own, in a
+virtual directory next to the original:
+
+```sh
+peeptree --unpack -e bin,img,trx,chk /src /mnt/flat
+```
+
+```
+router.bin
+router.bin.unpacked/
+  0x00000000.uimage         kernel: uImage header + LZMA-compressed Linux
+  0x0023AD30.squashfs       root file system: SquashFS 4.0, xz
+  0x00619188.unknown.bin    28608 bytes not identified by binwalk
+```
+
+- A part is a byte range of the original, read straight from it: nothing is
+  copied, extracted or written.
+- Part names are the offset in the original (hex, zero-padded so they sort),
+  binwalk's name for what was found and, where it differs, the usual extension
+  of the format, so other tools recognise it: `0x00001000.gzip.gz`,
+  `0x00002000.jpeg.jpg`.
+- The parts always cover the whole file: bytes binwalk does not identify are
+  shown as `unknown.bin`, or as `padding.bin` when they are all `0x00` or all
+  `0xFF` (erased flash).
+- A file that cannot be read gets an `.unpacked` directory with
+  `_unpack_error.txt` saying why.
+- Every file in the view carries extended attributes saying where its data
+  comes from: `user.peeptree.source` (original path), and for parts
+  `user.peeptree.offset`, `user.peeptree.length` and
+  `user.peeptree.description`. Read them with `xattr -l` (macOS) or
+  `getfattr -d` (Linux).
+- The manifest lists every part with the original's path, the decimal
+  `offset` and binwalk's description in `detail` (kernel version, compression,
+  CPU, creation time, ...).
+- Every scanned file is read in full and held in memory while it is scanned, so
+  files larger than `--unpack-max-mib` (default 256) are not scanned. Select
+  the files to scan with `-t`/`-e`: binwalk also finds things inside ordinary
+  files, such as thumbnails inside JPEGs.
+- Parts are not decompressed or opened yet: the SquashFS above is shown as an
+  image, not as its files.
+
 ## Evidence protection
 
 - **atime:** the mount flags are checked before every directory is read. If the source is neither `ro` nor `noatime`, the tool refuses to continue (override with `--allow-atime`). On Linux, files are also opened with `O_NOATIME` where possible, including when reading signatures.
@@ -177,3 +222,7 @@ Releases are numbered like systemd's: each release is one higher than the last (
 ## License
 
 MIT, see [LICENSE](LICENSE).
+
+`vendor/binwalk` is binwalk 3.1.0 (MIT, Copyright (c) 2024 devttys0) with its
+command line tool removed so that it builds for every target; see
+[vendor/binwalk/PEEPTREE.md](vendor/binwalk/PEEPTREE.md).

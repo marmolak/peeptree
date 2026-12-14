@@ -1,0 +1,179 @@
+//! What the mount shows: the flat root with every selected file and, with
+//! --unpack, a virtual `<name>.unpacked` directory next to each file that has
+//! embedded parts. Nodes are never removed; a node's index + 1 is its inode.
+
+use crate::naming::fold;
+use crate::walk::Found;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
+
+/// Index of the root directory.
+pub const ROOT: usize = 0;
+
+pub enum Kind {
+    Dir {
+        /// In the order they were added.
+        children: Vec<usize>,
+        /// Folded name -> child.
+        index: HashMap<Vec<u8>, usize>,
+        /// The file this directory unpacks (None for the root).
+        of: Option<usize>,
+    },
+    /// A regular file from the source.
+    File(Found),
+    /// `len` bytes at `offset` of another node's data, found by binwalk.
+    Slice {
+        container: usize,
+        offset: u64,
+        len: u64,
+        /// binwalk's description of what was found.
+        description: String,
+    },
+    /// A short text made by peeptree about node `container`, such as why it
+    /// could not be unpacked.
+    Note { container: usize, text: String },
+}
+
+pub struct Node {
+    pub parent: usize,
+    pub name: OsString,
+    pub kind: Kind,
+}
+
+pub struct Tree {
+    pub nodes: Vec<Node>,
+    fold_case: bool,
+}
+
+impl Tree {
+    pub fn new(fold_case: bool) -> Self {
+        let root = Node {
+            parent: ROOT,
+            name: OsString::new(),
+            kind: Kind::Dir {
+                children: Vec::new(),
+                index: HashMap::new(),
+                of: None,
+            },
+        };
+        Self {
+            nodes: vec![root],
+            fold_case,
+        }
+    }
+
+    // only macOS tells the kernel about it
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn fold_case(&self) -> bool {
+        self.fold_case
+    }
+
+    /// Add a node under `parent`. The name must be free (see `free_name`).
+    pub fn add(&mut self, parent: usize, name: OsString, kind: Kind) -> usize {
+        let idx = self.nodes.len();
+        let key = fold(name.as_bytes(), self.fold_case);
+        match &mut self.nodes[parent].kind {
+            Kind::Dir {
+                children, index, ..
+            } => {
+                let old = index.insert(key, idx);
+                assert!(old.is_none(), "duplicate name {name:?}");
+                children.push(idx);
+            }
+            _ => panic!("parent {parent} is not a directory"),
+        }
+        self.nodes.push(Node { parent, name, kind });
+        idx
+    }
+
+    pub fn child(&self, parent: usize, name: &[u8]) -> Option<usize> {
+        match &self.nodes.get(parent)?.kind {
+            Kind::Dir { index, .. } => index.get(&fold(name, self.fold_case)).copied(),
+            _ => None,
+        }
+    }
+
+    /// `wanted`, or `wanted~2`, `wanted~3`, ... whichever is free in `parent`.
+    pub fn free_name(&self, parent: usize, wanted: &[u8]) -> OsString {
+        let mut name = wanted.to_vec();
+        let mut n = 1;
+        while self.child(parent, &name).is_some() {
+            n += 1;
+            name = wanted.to_vec();
+            name.extend_from_slice(format!("~{n}").as_bytes());
+        }
+        OsString::from(std::ffi::OsStr::from_bytes(&name))
+    }
+
+    /// Path below the mount point, e.g. `fw.bin.unpacked/0x00000040.uimage`.
+    pub fn path(&self, mut idx: usize) -> Vec<u8> {
+        let mut parts = Vec::new();
+        while idx != ROOT {
+            parts.push(self.nodes[idx].name.as_bytes());
+            idx = self.nodes[idx].parent;
+        }
+        parts.reverse();
+        parts.join(&b'/')
+    }
+
+    /// The source file a node's data is read from.
+    pub fn source(&self, idx: usize) -> Option<&Found> {
+        match &self.nodes.get(idx)?.kind {
+            Kind::File(f) => Some(f),
+            Kind::Slice { container, .. } | Kind::Note { container, .. } => self.source(*container),
+            Kind::Dir { .. } => None,
+        }
+    }
+
+    /// Byte range of the source file a node covers: (offset, length).
+    pub fn range(&self, idx: usize) -> Option<(u64, u64)> {
+        match &self.nodes.get(idx)?.kind {
+            Kind::File(f) => Some((0, f.meta.len())),
+            Kind::Slice {
+                container,
+                offset,
+                len,
+                ..
+            } => {
+                let (base, _) = self.range(*container)?;
+                Some((base + offset, *len))
+            }
+            Kind::Note { .. } | Kind::Dir { .. } => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir() -> Kind {
+        Kind::Dir {
+            children: Vec::new(),
+            index: HashMap::new(),
+            of: None,
+        }
+    }
+
+    #[test]
+    fn names_paths_and_folding() {
+        let mut t = Tree::new(true);
+        let d = t.add(ROOT, "Fw.bin.unpacked".into(), dir());
+        assert_eq!(t.child(ROOT, b"fw.BIN.unpacked"), Some(d));
+        assert_eq!(t.free_name(ROOT, b"FW.bin.unpacked"), "FW.bin.unpacked~2");
+        assert_eq!(t.free_name(ROOT, b"other"), "other");
+        let s = t.add(
+            d,
+            "0x00000040.uimage".into(),
+            Kind::Slice {
+                container: d,
+                offset: 64,
+                len: 10,
+                description: String::new(),
+            },
+        );
+        assert_eq!(t.path(s), b"Fw.bin.unpacked/0x00000040.uimage");
+        assert_eq!(t.child(s, b"x"), None);
+    }
+}

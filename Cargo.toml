@@ -15,6 +15,8 @@ libc = "0.2"
 # macOS: macFUSE 5.5+ FSKit backend, loaded at run time, nothing to link.
 fuser = "0.20"
 infer = "0.22"
+# trimmed copy, see vendor/binwalk/PEEPTREE.md
+binwalk = { path = "vendor/binwalk" }
 
 [profile.release]
 lto = true

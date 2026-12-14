@@ -1,6 +1,6 @@
 //! TSV mapping of flat names back to the original files.
 
-use crate::flatfs::Entry;
+use crate::tree::{Kind, Tree};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -35,19 +35,38 @@ pub fn escape(bytes: &[u8]) -> String {
     out
 }
 
-pub fn write(mut w: impl Write, entries: &[Entry]) -> io::Result<()> {
+/// One row per file in the view, in tree order. Parts found by --unpack have
+/// the path of the file they come from, their offset in it, and binwalk's
+/// description.
+pub fn write(mut w: impl Write, tree: &Tree) -> io::Result<()> {
     writeln!(
         w,
-        "name\toriginal_path\tsize\tmode\tuid\tgid\tmtime\tctime\tdev\tino\tnlink\tcontent_type"
+        "name\toriginal_path\tsize\tmode\tuid\tgid\tmtime\tctime\tdev\tino\tnlink\tcontent_type\toffset\tdetail"
     )?;
-    for e in entries {
-        let m = &e.found.meta;
+    for (idx, node) in tree.nodes.iter().enumerate() {
+        let (offset, detail, content_type) = match &node.kind {
+            Kind::Dir { .. } => continue,
+            Kind::File(f) => (String::new(), "", f.content.map_or("", |t| t.mime_type())),
+            Kind::Slice { description, .. } => {
+                let (off, _) = tree.range(idx).expect("slice range");
+                (off.to_string(), description.as_str(), "")
+            }
+            Kind::Note { text, .. } => (String::new(), text.trim_end(), "text/plain"),
+        };
+        let len = match &node.kind {
+            Kind::Note { text, .. } => text.len() as u64,
+            _ => tree.range(idx).map_or(0, |(_, len)| len),
+        };
+        let Some(f) = tree.source(idx) else {
+            continue;
+        };
+        let m = &f.meta;
         writeln!(
             w,
-            "{}\t{}\t{}\t{:o}\t{}\t{}\t{}.{:09}\t{}.{:09}\t{}\t{}\t{}\t{}",
-            escape(e.name.as_bytes()),
-            escape(e.found.path.as_os_str().as_bytes()),
-            m.len(),
+            "{}\t{}\t{}\t{:o}\t{}\t{}\t{}.{:09}\t{}.{:09}\t{}\t{}\t{}\t{}\t{}\t{}",
+            escape(&tree.path(idx)),
+            escape(f.path.as_os_str().as_bytes()),
+            len,
             m.mode(),
             m.uid(),
             m.gid(),
@@ -58,7 +77,9 @@ pub fn write(mut w: impl Write, entries: &[Entry]) -> io::Result<()> {
             m.dev(),
             m.ino(),
             m.nlink(),
-            e.found.content.map_or("", |t| t.mime_type()),
+            content_type,
+            offset,
+            escape(detail.as_bytes()),
         )?;
     }
     w.flush()

@@ -81,7 +81,7 @@
 
               src = lib.fileset.toSource {
                 root = ./.;
-                fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ];
+                fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./vendor ];
               };
 
               # Crates are vendored from Cargo.lock (checksums are in the lock
