@@ -108,6 +108,31 @@ nix build "path:$PWD#release"                        # release tarballs + SHA256
 With `path:` Nix copies the whole directory to the store, ignoring
 `.gitignore`, so run `cargo clean` first if `target/` is large.
 
+### Podman
+
+`docker/` holds a build environment on Debian trixie (slim) with a pinned
+toolchain: Rust 1.100.1, zig 0.17.1 (checksum-verified) and cargo-zigbuild
+0.25.0. All you need is podman, on an x86_64 or arm64 host, Linux or a Mac with
+`podman machine`. The build always runs in a Linux container; the macOS binary
+is cross-built there with zig as the linker, so no macOS SDK or Xcode is
+needed. The image is built on first use; later runs reuse it.
+
+| Script | Builds for |
+|---|---|
+| `docker/build-mac.sh` | macOS 27+ on Apple Silicon (arm64) |
+| `docker/build-linux.sh` | Linux x86_64 and arm64, static (musl) |
+
+```sh
+docker/build-mac.sh                                # aarch64-apple-darwin, checks minimum macOS 27.0
+docker/build-linux.sh                              # static x86_64 and arm64 Linux
+docker/build-linux.sh x86_64-unknown-linux-musl    # one target only
+```
+
+The repository is mounted into the container and the build runs as your user
+(`--userns=keep-id`). Everything it writes, including results, crate and zig
+caches, stays in `target/podman/`, e.g.
+`target/podman/aarch64-apple-darwin/release/peeptree`.
+
 ### Release
 
 ```sh
