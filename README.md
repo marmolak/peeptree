@@ -85,6 +85,8 @@ Z macFUSE se při buildu nic nelinkuje. `fuser` 0.20 si jeho framework MFMount n
 cross/release.sh     # dist/: tarbally pro Linux x86_64 a macOS arm64 + SHA256SUMS
 ```
 
+Verze se číslují jako u systemd: každý release má o jedničku vyšší číslo (1, 2, 3, …). Cargo vyžaduje semver, proto je v `Cargo.toml` `N.0.0`. Tag i název tarballu používají jen `N` (`v3`, `peeptree-3-aarch64-apple-darwin.tar.gz`).
+
 ## Licence
 
 MIT, viz [LICENSE](LICENSE).

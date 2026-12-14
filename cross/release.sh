@@ -4,7 +4,13 @@
 # x86_64-unknown-linux-musl, zig, cargo-zigbuild.
 set -eu
 cd "$(dirname "$0")/.."
-version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+# Releases are numbered 1, 2, 3, ... (each one n+1). Cargo needs semver, so
+# Cargo.toml holds N.0.0 and only N is used here.
+semver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+version=${semver%.0.0}
+case $version in
+    ''|*[!0-9]*) echo "Cargo.toml version must be N.0.0, got $semver" >&2; exit 1 ;;
+esac
 export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-27.0}
 rm -rf dist
 mkdir -p dist

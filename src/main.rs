@@ -30,10 +30,13 @@ enum CaseMode {
 /// Read-only flat view of a whole directory tree, for browsing evidence.
 ///
 /// Every regular file below SOURCE appears directly in MOUNTPOINT. Names that
-/// occur more than once get a tag from their original path (name~1a2b3c4d.ext).
-/// Without MOUNTPOINT only the manifest is printed.
+/// occur more than once are told apart as chosen by --names (by default the
+/// parent directory is prepended: IMG_0001.JPG__large.jpg). Without
+/// MOUNTPOINT only the manifest is printed.
 #[derive(Parser)]
-#[command(version)]
+// Releases are numbered 1, 2, 3, ...; Cargo needs semver, so only the major
+// part of the package version is shown.
+#[command(version = env!("CARGO_PKG_VERSION_MAJOR"))]
 struct Cli {
     /// Directory to scan (should be on a read-only or noatime mount)
     #[arg(required_unless_present = "list_types")]
