@@ -6,6 +6,7 @@ mod fit;
 mod flatfs;
 mod guard;
 mod image;
+mod index;
 mod manifest;
 mod naming;
 mod ro;
@@ -26,6 +27,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::BufWriter;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -99,6 +101,10 @@ struct Cli {
     /// Write the name -> original path mapping (TSV) to this new file
     #[arg(long, value_name = "FILE")]
     manifest: Option<PathBuf>,
+    /// Write the manifest, the errors and the run's status as an SQLite
+    /// database to this new file [default with --manifest: MANIFEST.sqlite]
+    #[arg(long, value_name = "FILE")]
+    index: Option<PathBuf>,
     /// Write what could not be scanned or unpacked, with the reasons, to this
     /// new file (TSV) [default with --manifest: MANIFEST.errors.tsv]
     #[arg(long, value_name = "FILE")]
@@ -140,7 +146,13 @@ fn main() {
 /// Create a new output file outside the source, before the scan.
 fn create_output(path: &Path, source: &Path) -> Result<File, Box<dyn Error>> {
     ensure_outside(path, source)?;
-    Ok(File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?)
+    // case data: readable by the analyst only
+    Ok(std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
 fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
@@ -190,6 +202,17 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         Some(path) => Some(create_output(path, &source)?),
         None => None,
     };
+    let index_path = cli.index.clone().or_else(|| {
+        cli.manifest.as_ref().map(|m| {
+            let mut p = m.clone().into_os_string();
+            p.push(".sqlite");
+            PathBuf::from(p)
+        })
+    });
+    // made now so a bad path fails before the scan; SQLite fills it later
+    if let Some(path) = &index_path {
+        create_output(path, &source)?;
+    }
 
     if let Some(mp) = &cli.mountpoint {
         check_mountpoint(mp)?;
@@ -358,8 +381,19 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         manifest::write_report(BufWriter::new(f), &status, &res.errors, &problems)?;
         eprintln!("peeptree: error report written to {}", path.display());
     }
+    if let Some(path) = &index_path {
+        index::write(
+            path,
+            manifest::tree_rows(&tree),
+            &status,
+            &res.errors,
+            &problems,
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!("peeptree: index written to {}", path.display());
+    }
     if let (Some(path), Some(f)) = (&cli.manifest, manifest_file) {
-        manifest::write(BufWriter::new(f), &tree, &status)?;
+        manifest::write(BufWriter::new(f), manifest::tree_rows(&tree), &status)?;
         eprintln!("peeptree: manifest written to {}", path.display());
     }
     if !status.complete() {
@@ -382,7 +416,11 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
 
     let Some(mountpoint) = cli.mountpoint.clone() else {
         if cli.manifest.is_none() {
-            manifest::write(BufWriter::new(std::io::stdout().lock()), &tree, &status)?;
+            manifest::write(
+                BufWriter::new(std::io::stdout().lock()),
+                manifest::tree_rows(&tree),
+                &status,
+            )?;
         }
         return Ok(code);
     };

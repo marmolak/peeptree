@@ -103,9 +103,10 @@
                 export HOME=$TMPDIR
                 export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global-cache
                 export ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local-cache
-                # nixpkgs asks zstd-sys to link the system's zstd; for a
-                # cross build it must compile its bundled copy.
-                unset ZSTD_SYS_USE_PKG_CONFIG
+                # nixpkgs asks zstd-sys and libsqlite3-sys to link the
+                # system's libraries; a cross build compiles their bundled
+                # copies.
+                unset ZSTD_SYS_USE_PKG_CONFIG LIBSQLITE3_SYS_USE_PKG_CONFIG
                 cargo zigbuild --offline --release --target ${target}
                 runHook postBuild
               '';

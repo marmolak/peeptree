@@ -24,6 +24,8 @@ peeptree [OPTIONS] <SOURCE> [MOUNTPOINT]
 
   If a name is still ambiguous (e.g. `a/1/large.jpg` and `b/1/large.jpg`), a hash is added: `1__large~1a2b3c4d.jpg`. A generated name never takes the place of a real file with the same name. Paths that are too long are cut from the left, so the file name stays whole.
 - `--manifest FILE` writes a TSV mapping `name → original path, size, mode, uid, gid, mtime, ctime, dev, ino, nlink, content_type, offset, detail`, after a first line saying whether it is complete (see [Completeness and errors](#completeness-and-errors)). The file must not exist and must not lie inside the source. Without `MOUNTPOINT` the manifest is printed to stdout (dry run).
+- `--index FILE` writes the same, and more, as an SQLite database (see [Index](#index)); with `--manifest FILE` it goes to `FILE.sqlite` unless `--index` says otherwise.
+- Every file peeptree writes (manifest, error report, index) is new (it refuses to overwrite), outside the source, and readable by its owner only (mode 600): it holds case data.
 - Symlinks, FIFOs, sockets and devices are skipped (they are counted in the summary). Symlinks are never followed.
 - To unmount, press Ctrl-C in the terminal where peeptree runs.
 
@@ -209,6 +211,30 @@ ax53.bin.unpacked/
   - Names that differ only in case get `~2` on macOS, where names are
     compared without case, and so does a path an archive holds twice.
   - Files inside an image or archive are not scanned by binwalk.
+
+## Index
+
+The index is the manifest as an SQLite database, for questions a TSV file
+answers badly. It has three tables:
+
+- `nodes`: every entry of the view, directories included, with `id` (its
+  inode in the view), `parent`, `name`, `path`, `kind` (`file`, `dir`,
+  `part`, `stream`, `note`, `image_file`, `symlink`), `original_path`,
+  `size`, `mode`, `uid`, `gid`, `mtime`, `mtime_ns`, the source file's
+  `ctime`, `ctime_ns`, `dev`, `ino`, `nlink`, `content_type`, `offset`,
+  `detail` and `link_target`. Names and paths are TEXT, or BLOB when they are
+  not UTF-8.
+- `errors`: the error report (`phase`, `kind`, `path`, `source`, `message`).
+- `run`: the status line's fields, and the command line.
+
+```sh
+sqlite3 ~/case/manifest.tsv.sqlite \
+  "SELECT path, size FROM nodes
+   WHERE content_type LIKE 'image/%' AND size > 5000000
+     AND mtime BETWEEN strftime('%s','2025-03-01') AND strftime('%s','2025-04-01')"
+sqlite3 ~/case/manifest.tsv.sqlite \
+  "SELECT path, detail FROM nodes WHERE kind = 'part' AND detail LIKE '%Linux%'"
+```
 
 ## Completeness and errors
 

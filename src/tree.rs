@@ -94,6 +94,8 @@ pub struct Node {
 pub struct Tree {
     pub nodes: Vec<Node>,
     fold_case: bool,
+    /// false for detached nodes; may be shorter than `nodes` (true beyond).
+    attached: Vec<bool>,
 }
 
 impl Tree {
@@ -111,6 +113,7 @@ impl Tree {
         Self {
             nodes: vec![root],
             fold_case,
+            attached: Vec::new(),
         }
     }
 
@@ -135,6 +138,30 @@ impl Tree {
             _ => panic!("parent {parent} is not a directory"),
         }
         self.nodes.push(Node { parent, name, kind });
+        idx
+    }
+
+    /// Whether a node is reachable from the root: false for nodes added
+    /// with `add_detached`.
+    pub fn is_attached(&self, idx: usize) -> bool {
+        idx == ROOT || self.attached.get(idx).copied().unwrap_or(true)
+    }
+
+    /// Add a node that is in no directory: a source file that only serves
+    /// as the container of parts, when the file itself is listed elsewhere
+    /// (the SQLite store).
+    #[allow(dead_code)]
+    pub fn add_detached(&mut self, name: OsString, kind: Kind) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(Node {
+            parent: ROOT,
+            name,
+            kind,
+        });
+        if self.attached.len() < idx {
+            self.attached.resize(idx, true);
+        }
+        self.attached.push(false);
         idx
     }
 
