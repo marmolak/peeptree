@@ -95,10 +95,8 @@ impl FlatFs {
                 description,
                 ..
             } => {
-                out.push((
-                    "user.peeptree.decompressed_from",
-                    self.tree.path(*container),
-                ));
+                // decompressed data, a UBI volume, device tree source
+                out.push(("user.peeptree.derived_from", self.tree.path(*container)));
                 out.push((
                     "user.peeptree.description",
                     description.clone().into_bytes(),

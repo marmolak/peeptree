@@ -109,12 +109,12 @@ ax53.bin.unpacked/
   0x00001292.ubi.unpacked/
     vol0.kernel                   FIT image with the kernel
     vol0.kernel.unpacked/
-      0x00000000.dtb.unpacked/
-        kernel@1.lzma             Linux 4.4.60, ARM, load 0x41208000
-        kernel@1.lzma.out         the kernel, decompressed
-        kernel@1.lzma.out.unpacked/   its initramfs (gzip, cpio), ...
-        fdt@mp03.3-c3.dtb         one device tree per board variant
-        ...
+      kernel@1.lzma               Linux 4.4.60, ARM, load 0x41208000
+      kernel@1.lzma.out           the kernel, decompressed
+      kernel@1.lzma.out.unpacked/ its initramfs (gzip, cpio), ...
+      fdt@mp03.3-c3.dtb           one device tree per board variant
+      fdt@mp03.3-c3.dts           the same as source text
+      ...
     vol1.ubi_rootfs               the root file system volume
     vol1.ubi_rootfs.unpacked/
       0x00000000.squashfs
@@ -136,8 +136,8 @@ ax53.bin.unpacked/
   comes from: `user.peeptree.source` (original path); for parts
   `user.peeptree.offset`, `user.peeptree.length`,
   `user.peeptree.description` and, inside decompressed data,
-  `user.peeptree.cut_from`; for decompressed data
-  `user.peeptree.decompressed_from` and `user.peeptree.description`; for
+  `user.peeptree.cut_from`; for decompressed data, UBI volumes and device
+  tree source `user.peeptree.derived_from` and `user.peeptree.description`; for
   files from an image or archive `user.peeptree.in_image` and
   `user.peeptree.path_in_image`. Read them
   with `xattr -l` (macOS) or `getfattr -d` (Linux).
@@ -188,7 +188,13 @@ ax53.bin.unpacked/
   architecture, compression and load address in the description. Compressed
   images are decompressed (gzip, LZMA, bzip2), uncompressed ones scanned,
   like any other part; image data inside the tree and after it
-  (`data-offset`, `data-position`) are both found.
+  (`data-offset`, `data-position`) are both found. Data that is one FIT and
+  nothing else (a UBI kernel volume, an `.itb` file) shows the images
+  directly, without a level for the FIT itself.
+- Plain device trees (found by binwalk, or images of a FIT) get their source
+  text next to them, `NAME.dts`, in the form of `dtc -I dtb -O dts`: board
+  model and `compatible`, memory, flash controllers and partitions,
+  peripherals. Phandle references are shown as numbers.
 - For all of these:
   - Files have the owner, permissions and modification time the image
     records (in the view without write and execute bits; the full mode is in

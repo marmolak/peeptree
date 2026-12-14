@@ -278,11 +278,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         if u.images + u.images_failed > 0 {
             eprintln!(
                 "peeptree: unpack: opened {} images/archives (SquashFS, cpio, tar, UBI with {} \
-                 volumes, FIT with {} images): {} files ({} MiB in memory), {} symlinks; {} devices/FIFOs/sockets and {} other entries not \
+                 volumes, FIT with {} images, {} device trees as source): {} files ({} MiB in memory), {} symlinks; {} devices/FIFOs/sockets and {} other entries not \
                  shown (see _not_shown.txt), {} renamed; {} could not be read",
                 u.images,
                 u.ubi_volumes,
                 u.fit_images,
+                u.dts,
                 u.fs_files,
                 u.fs_bytes >> 20,
                 u.fs_symlinks,

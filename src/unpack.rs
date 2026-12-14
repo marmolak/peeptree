@@ -117,6 +117,8 @@ pub struct Stats {
     pub ubi_volumes: u64,
     /// Images inside FIT images.
     pub fit_images: u64,
+    /// Device trees given their source text.
+    pub dts: u64,
     /// Files left out because they are larger than the limit.
     pub too_large: u64,
 }
@@ -228,10 +230,6 @@ pub fn part_name(p: &Part) -> String {
     }
 }
 
-fn p_is_fit(kind: &Kind) -> bool {
-    matches!(kind, Kind::Slice { description, .. } if description.contains("Device tree blob"))
-}
-
 /// A name from inside the data made safe for a file name.
 fn safe_name(s: &str) -> String {
     let out: String = s
@@ -296,6 +294,8 @@ pub struct PartTree {
     /// Parts of this part: the images of a FIT, or what binwalk finds in an
     /// uncompressed one.
     pub sub: Option<Vec<PartTree>>,
+    /// Source text of a plain device tree.
+    pub dts: Option<Result<String, String>>,
 }
 
 pub struct UbiTree {
@@ -354,7 +354,20 @@ impl Budget {
 /// Find the parts of `data`, decompress those that are compressed and look
 /// into the result the same way.
 fn analyze(bw: &binwalk::Binwalk, data: &[u8], depth: u32, budget: &Budget) -> Vec<PartTree> {
-    parts(bw, data)
+    let parts = parts(bw, data);
+    // Data that is one FIT and nothing else (a UBI kernel volume, a .itb
+    // file): its images are the parts, without a level for the FIT itself.
+    if let [p] = parts.as_slice() {
+        if p.name == "dtb" && p.offset == 0 && p.len == data.len() as u64 {
+            if let Ok(images) = fit::images(data) {
+                return fit_parts(images)
+                    .into_iter()
+                    .map(|p| part_tree(bw, data, p, depth + 1, budget))
+                    .collect();
+            }
+        }
+    }
+    parts
         .into_iter()
         .map(|part| part_tree(bw, data, part, depth, budget))
         .collect()
@@ -406,22 +419,26 @@ fn part_tree(
         })
     });
     // A FIT shows its images; an uncompressed one is scanned as is.
-    let sub = match part.name.as_str() {
-        "dtb" if depth < MAX_DEPTH => fit::images(input).ok().map(|imgs| {
+    let fit_images = (part.name == "dtb").then(|| fit::images(input));
+    let sub = match (part.name.as_str(), fit_images) {
+        ("dtb", Some(Ok(imgs))) if depth < MAX_DEPTH => Some(
             fit_parts(imgs)
                 .into_iter()
                 .map(|p| part_tree(bw, input, p, depth + 1, budget))
-                .collect()
-        }),
-        "fit_data" if depth < MAX_DEPTH => Some(analyze(bw, input, depth + 1, budget)),
+                .collect(),
+        ),
+        ("fit_data", _) if depth < MAX_DEPTH => Some(analyze(bw, input, depth + 1, budget)),
         _ => None,
     };
+    // A plain device tree (not a FIT) gets its source text.
+    let dts = (part.name == "dtb" && sub.is_none()).then(|| fit::to_dts(input));
     PartTree {
         part,
         decoded,
         image,
         ubi,
         sub,
+        dts,
     }
 }
 
@@ -662,6 +679,9 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
             stats.gaps += 1;
         }
         stats.parts += 1;
+        if p.label.is_some() {
+            stats.fit_images += 1;
+        }
         let slice_name = tree.free_name(dir, part_name(&p).as_bytes());
         let slice = tree.add(
             dir,
@@ -674,11 +694,35 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
             },
         );
         if let Some(sub) = pt.sub.filter(|s| !s.is_empty()) {
-            if p_is_fit(&tree.nodes[slice].kind) {
-                stats.fit_images += sub.len() as u64;
-            }
             let d = add_dir(tree, dir, slice);
             attach(tree, d, slice, sub, stats);
+        }
+        match pt.dts {
+            Some(Ok(text)) => {
+                stats.dts += 1;
+                // fdt@board.dtb -> fdt@board.dts, 0x007772A0.dtb -> 0x007772A0.dts
+                let base = slice_name.as_bytes();
+                let mut name = base.strip_suffix(b".dtb").unwrap_or(base).to_vec();
+                name.extend_from_slice(b".dts");
+                let name = tree.free_name(dir, &name);
+                tree.add(
+                    dir,
+                    name,
+                    Kind::Blob {
+                        container: slice,
+                        data: text.into_bytes(),
+                        description: "device tree source, decompiled by peeptree (as dtc -I dtb \
+                                      -O dts)"
+                            .into(),
+                    },
+                );
+            }
+            Some(Err(e)) => {
+                if let Kind::Slice { description, .. } = &mut tree.nodes[slice].kind {
+                    description.push_str(&format!("; not decompiled: {e}"));
+                }
+            }
+            None => {}
         }
         match pt.ubi {
             None => {}

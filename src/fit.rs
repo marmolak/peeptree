@@ -1,10 +1,9 @@
-//! Reading U-Boot FIT images (Flattened Image Tree) found by --unpack: a
+//! Reading flattened device trees found by --unpack: U-Boot FIT images (a
 //! device tree whose /images node holds the kernel, device trees and
 //! ramdisks of a firmware, each with its type, compression and load
-//! address. Image data is either inside the tree (`data`) or after it
-//! (`data-offset`, `data-position`).
-
-use std::collections::BTreeMap;
+//! address; image data is either inside the tree, `data`, or after it,
+//! `data-offset`, `data-position`), and plain device trees, which are
+//! turned into source text like `dtc -I dtb -O dts` does.
 
 const MAGIC: u32 = 0xD00D_FEED;
 const BEGIN_NODE: u32 = 1;
@@ -26,7 +25,25 @@ pub struct FitImage {
     pub description: String,
 }
 
-type Prop = (String, usize, usize);
+/// A node of a device tree; property values are ranges of the blob.
+struct Node {
+    name: String,
+    props: Vec<(String, usize, usize)>,
+    children: Vec<Node>,
+}
+
+impl Node {
+    fn prop<'a>(&self, data: &'a [u8], key: &str) -> Option<&'a [u8]> {
+        self.props
+            .iter()
+            .find(|(n, _, _)| n == key)
+            .map(|&(_, at, len)| &data[at..at + len])
+    }
+
+    fn child(&self, name: &str) -> Option<&Node> {
+        self.children.iter().find(|c| c.name == name)
+    }
+}
 
 fn be32(d: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(d.get(at..at + 4)?.try_into().ok()?))
@@ -50,92 +67,97 @@ fn number(v: &[u8]) -> Option<u64> {
     }
 }
 
-/// The images of the FIT at the start of `data`; Err when it is not a FIT
-/// (a plain device tree has no /images node).
-pub fn images(data: &[u8]) -> Result<Vec<FitImage>, String> {
+/// The device tree at the start of `data`: its root node and total size.
+fn parse(data: &[u8]) -> Result<(Node, usize), String> {
     if be32(data, 0) != Some(MAGIC) {
         return Err("no device tree magic".into());
     }
-    let total = be32(data, 4).ok_or("short header")? as usize;
-    let off_struct = be32(data, 8).ok_or("short header")? as usize;
-    let off_strings = be32(data, 12).ok_or("short header")? as usize;
+    let short = || "short header".to_string();
+    let total = be32(data, 4).ok_or_else(short)? as usize;
+    let off_struct = be32(data, 8).ok_or_else(short)? as usize;
+    let off_strings = be32(data, 12).ok_or_else(short)? as usize;
     let strings = data
         .get(off_strings..)
         .ok_or("strings block out of range")?;
+    let past_end = || "structure runs past the end".to_string();
 
-    // properties (name, value offset, value length) of each node under
-    // /images, in order
-    let mut nodes: BTreeMap<usize, (String, Vec<Prop>)> = BTreeMap::new();
-    let mut path: Vec<String> = Vec::new();
+    let mut stack: Vec<Node> = Vec::new();
+    let mut root = None;
     let mut pos = off_struct;
-    let mut node_no = 0;
     loop {
-        let token = be32(data, pos).ok_or("structure runs past the end")?;
+        let token = be32(data, pos).ok_or_else(past_end)?;
         pos += 4;
         match token {
             BEGIN_NODE => {
-                let rest = data.get(pos..).ok_or("structure runs past the end")?;
-                let name = cstr(rest);
+                let name = cstr(data.get(pos..).ok_or_else(past_end)?);
                 pos = align4(pos + name.len() + 1);
-                path.push(name.clone());
-                if path.len() == 3 && path[1] == "images" {
-                    node_no += 1;
-                    nodes.insert(node_no, (name, Vec::new()));
-                }
+                stack.push(Node {
+                    name,
+                    props: Vec::new(),
+                    children: Vec::new(),
+                });
             }
             END_NODE => {
-                path.pop().ok_or("unbalanced nodes")?;
+                let node = stack.pop().ok_or("unbalanced nodes")?;
+                match stack.last_mut() {
+                    Some(parent) => parent.children.push(node),
+                    None => root = Some(node),
+                }
             }
             PROP => {
-                let len = be32(data, pos).ok_or("structure runs past the end")? as usize;
-                let name_off = be32(data, pos + 4).ok_or("structure runs past the end")? as usize;
-                let value_at = pos + 8;
-                if value_at + len > data.len() {
+                let len = be32(data, pos).ok_or_else(past_end)? as usize;
+                let name_off = be32(data, pos + 4).ok_or_else(past_end)? as usize;
+                let at = pos + 8;
+                if at + len > data.len() {
                     return Err("property runs past the end".into());
                 }
-                pos = align4(value_at + len);
-                if path.len() == 3 && path[1] == "images" {
-                    let name = cstr(strings.get(name_off..).ok_or("bad property name")?);
-                    if let Some((_, props)) = nodes.get_mut(&node_no) {
-                        props.push((name, value_at, len));
-                    }
-                }
+                pos = align4(at + len);
+                let name = cstr(strings.get(name_off..).ok_or("bad property name")?);
+                stack
+                    .last_mut()
+                    .ok_or("property outside a node")?
+                    .props
+                    .push((name, at, len));
             }
             NOP => {}
             END => break,
             t => return Err(format!("unknown structure token {t}")),
         }
     }
-    if node_no == 0 {
-        return Err("a device tree, not a FIT image (no /images)".into());
-    }
+    Ok((root.ok_or("no root node")?, total))
+}
 
+/// The images of the FIT at the start of `data`; Err when it is not a FIT
+/// (a plain device tree has no /images node).
+pub fn images(data: &[u8]) -> Result<Vec<FitImage>, String> {
+    let (root, total) = parse(data)?;
+    let images = root
+        .child("images")
+        .filter(|n| !n.children.is_empty())
+        .ok_or("a device tree, not a FIT image (no /images)")?;
     let mut out = Vec::new();
-    for (_, (name, props)) in nodes {
-        let get = |key: &str| {
-            props
-                .iter()
-                .find(|(n, _, _)| n == key)
-                .map(|&(_, at, len)| &data[at..at + len])
-        };
+    for node in &images.children {
+        let get = |key: &str| node.prop(data, key);
         let text = |key: &str| get(key).map(cstr).unwrap_or_default();
-        let (offset, len) = if let Some((_, at, len)) = props.iter().find(|(n, _, _)| n == "data") {
-            (*at as u64, *len as u64)
-        } else {
-            // external data, after the tree or at an absolute position
-            let size = get("data-size").and_then(number);
-            let start = get("data-offset")
-                .and_then(number)
-                .map(|o| align4(total) as u64 + o)
-                .or_else(|| get("data-position").and_then(number));
-            match (start, size) {
-                (Some(s), Some(n)) => (s, n),
-                _ => continue,
+        let (offset, len) = match node.props.iter().find(|(n, _, _)| n == "data") {
+            Some(&(_, at, len)) => (at as u64, len as u64),
+            None => {
+                // external data, after the tree or at an absolute position
+                let size = get("data-size").and_then(number);
+                let start = get("data-offset")
+                    .and_then(number)
+                    .map(|o| align4(total) as u64 + o)
+                    .or_else(|| get("data-position").and_then(number));
+                match (start, size) {
+                    (Some(s), Some(n)) => (s, n),
+                    _ => continue,
+                }
             }
         };
         if offset + len > data.len() as u64 {
             continue;
         }
+        let name = &node.name;
         let mut description = format!("FIT image \"{name}\"");
         let desc = text("description");
         if !desc.is_empty() {
@@ -153,7 +175,7 @@ pub fn images(data: &[u8]) -> Result<Vec<FitImage>, String> {
             }
         }
         out.push(FitImage {
-            name,
+            name: name.clone(),
             offset,
             len,
             compression: text("compression"),
@@ -176,6 +198,82 @@ pub fn extent(data: &[u8]) -> Option<u64> {
             .unwrap_or(total)
             .max(total),
     )
+}
+
+/// The device tree at the start of `data` as source text, in the form of
+/// `dtc -I dtb -O dts`: strings as strings, whole 32-bit words as cells,
+/// anything else as bytes. Phandle references are shown as numbers.
+pub fn to_dts(data: &[u8]) -> Result<String, String> {
+    let (root, _) = parse(data)?;
+    let mut out = String::from("/dts-v1/;\n");
+    // memory reservations: pairs of address and size, ended by zeros
+    if let Some(mut at) = be32(data, 16).map(|o| o as usize) {
+        out.push('\n');
+        while let (Some(a), Some(b)) = (data.get(at..at + 8), data.get(at + 8..at + 16)) {
+            let (addr, size) = (number(a).unwrap_or(0), number(b).unwrap_or(0));
+            if addr == 0 && size == 0 {
+                break;
+            }
+            out.push_str(&format!("/memreserve/ {addr:#x} {size:#x};\n"));
+            at += 16;
+        }
+    }
+    write_node(&mut out, data, &root, 0);
+    Ok(out)
+}
+
+fn write_node(out: &mut String, data: &[u8], node: &Node, depth: usize) {
+    let indent = "\t".repeat(depth);
+    let name = if depth == 0 { "/" } else { node.name.as_str() };
+    out.push_str(&format!("{indent}{name} {{\n"));
+    for (key, at, len) in &node.props {
+        let value = &data[*at..at + len];
+        out.push_str(&format!("{indent}\t{key}"));
+        if !value.is_empty() {
+            out.push_str(" = ");
+            out.push_str(&format_value(value));
+        }
+        out.push_str(";\n");
+    }
+    for (i, child) in node.children.iter().enumerate() {
+        if i > 0 || !node.props.is_empty() {
+            out.push('\n');
+        }
+        write_node(out, data, child, depth + 1);
+    }
+    out.push_str(&format!("{indent}}};\n"));
+}
+
+/// How dtc shows a property value.
+fn format_value(v: &[u8]) -> String {
+    // one or more NUL-terminated printable strings
+    let strings = v.last() == Some(&0)
+        && v[..v.len() - 1]
+            .split(|&b| b == 0)
+            .all(|s| !s.is_empty() && s.iter().all(|&b| (0x20..0x7f).contains(&b)));
+    if strings {
+        return v[..v.len() - 1]
+            .split(|&b| b == 0)
+            .map(|s| {
+                let s = String::from_utf8_lossy(s)
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                format!("\"{s}\"")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+    }
+    if v.len().is_multiple_of(4) {
+        let cells: Vec<String> = v
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| format!("{:#x}", u32::from_be_bytes(*c)))
+            .collect();
+        return format!("<{}>", cells.join(" "));
+    }
+    let bytes: Vec<String> = v.iter().map(|b| format!("{b:02x}")).collect();
+    format!("[{}]", bytes.join(" "))
 }
 
 #[cfg(test)]
@@ -280,6 +378,25 @@ pub mod tests {
         let r = &imgs[1];
         assert_eq!(&fit[r.offset as usize..][..r.len as usize], b"RAMDISK");
         assert_eq!(extent(&fit), Some(fit.len() as u64));
+    }
+
+    #[test]
+    fn dts_text() {
+        let fit = sample(b"KERNELDATA", b"RAMDISK");
+        let dts = to_dts(&fit).unwrap();
+        assert!(dts.starts_with("/dts-v1/;\n"), "{dts}");
+        assert!(dts.contains("/ {\n\tdescription = \"test FIT\";"), "{dts}");
+        assert!(dts.contains("\t\tkernel-1 {\n"), "{dts}");
+        assert!(dts.contains("load = <0x80008000>;"), "{dts}");
+        // not NUL-terminated, 10 bytes: shown as bytes
+        assert!(
+            dts.contains("data = [4b 45 52 4e 45 4c 44 41 54 41];"),
+            "{dts}"
+        );
+        assert_eq!(format_value(b"a\0bc\0"), "\"a\", \"bc\"");
+        assert_eq!(format_value(&[0, 0, 0, 1, 0, 0, 0, 2]), "<0x1 0x2>");
+        assert_eq!(format_value(&[1, 2, 3]), "[01 02 03]");
+        assert_eq!(format_value(b"say \"hi\"\0"), "\"say \\\"hi\\\"\"");
     }
 
     #[test]
