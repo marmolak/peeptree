@@ -1,13 +1,16 @@
+mod cpio;
 mod decode;
 mod ext;
 mod filter;
 mod flatfs;
 mod guard;
+mod image;
 mod manifest;
 mod naming;
 mod ro;
 mod signals;
 mod squashfs;
+mod tarball;
 mod tree;
 mod unpack;
 mod walk;
@@ -270,19 +273,19 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             cli.unpack_max_mib,
             errors.len()
         );
-        if u.filesystems + u.fs_failed > 0 {
+        if u.images + u.images_failed > 0 {
             eprintln!(
-                "peeptree: unpack: opened {} SquashFS images: {} files ({} MiB in memory), {} \
-                 symlinks; {} devices/FIFOs/sockets and {} files not shown (see _not_shown.txt), \
-                 {} renamed; {} images could not be read",
-                u.filesystems,
+                "peeptree: unpack: opened {} images/archives (SquashFS, cpio, tar): {} files ({} \
+                 MiB in memory), {} symlinks; {} devices/FIFOs/sockets and {} other entries not \
+                 shown (see _not_shown.txt), {} renamed; {} could not be read",
+                u.images,
                 u.fs_files,
                 u.fs_bytes >> 20,
                 u.fs_symlinks,
                 u.fs_special,
                 u.fs_omitted,
                 u.fs_renamed,
-                u.fs_failed
+                u.images_failed
             );
         }
         if u.decoded + u.decode_failed > 0 {

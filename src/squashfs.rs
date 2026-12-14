@@ -2,6 +2,7 @@
 //! format and the variants seen in router firmware (big endian, AVM,
 //! Netgear, SquashFS 3 with LZMA, ...). Files are decompressed into memory.
 
+use crate::image::{clean_path, Entry, EntryKind, Image, Meta};
 use backhand::kind::Kind;
 use backhand::traits::filesystem::BackhandInnerNode;
 use backhand::{create_squashfs_from_kind, FilesystemReaderTrait};
@@ -27,39 +28,6 @@ const KINDS: &[&str] = &[
     "be_v3_0_lzma_swap_standard",
 ];
 
-/// Owner, permission bits and mtime of an entry, as stored in the image.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Meta {
-    /// Permission bits only (no file type).
-    pub mode: u16,
-    pub uid: u32,
-    pub gid: u32,
-    pub mtime: u32,
-}
-
-pub enum EntryKind {
-    Dir,
-    File(Vec<u8>),
-    Symlink(Vec<u8>),
-    /// A device, FIFO or socket: listed, not shown as a file.
-    Special(String),
-    /// A file whose data was not read, and why.
-    Omitted(String),
-}
-
-pub struct Entry {
-    /// Path inside the image, without the leading `/`; empty for the root.
-    pub path: Vec<u8>,
-    pub meta: Meta,
-    pub kind: EntryKind,
-}
-
-pub struct Fs {
-    /// Which variant could read it, e.g. "le_v4_0".
-    pub variant: &'static str,
-    pub entries: Vec<Entry>,
-}
-
 fn open_any(data: &[u8]) -> Result<(&'static str, Box<dyn FilesystemReaderTrait + '_>), String> {
     let mut first_error = None;
     for &variant in KINDS {
@@ -76,17 +44,11 @@ fn open_any(data: &[u8]) -> Result<(&'static str, Box<dyn FilesystemReaderTrait 
 
 /// Read the image in `data`. `take(n)` is asked before each file of `n`
 /// bytes is decompressed and says whether it may be (memory limits).
-pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Result<Fs, String> {
+pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Result<Image, String> {
     let (variant, fs) = open_any(data)?;
     let mut entries = Vec::new();
     for node in fs.files() {
-        let path = node
-            .fullpath
-            .as_os_str()
-            .as_bytes()
-            .strip_prefix(b"/")
-            .unwrap_or(node.fullpath.as_os_str().as_bytes())
-            .to_vec();
+        let raw = node.fullpath.as_os_str().as_bytes();
         let h = node.header;
         let meta = Meta {
             mode: h.permissions & 0o7777,
@@ -115,9 +77,20 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
             BackhandInnerNode::NamedPipe => EntryKind::Special("FIFO".into()),
             BackhandInnerNode::Socket => EntryKind::Special("socket".into()),
         };
-        entries.push(Entry { path, meta, kind });
+        match clean_path(raw) {
+            Ok(path) => entries.push(Entry { path, meta, kind }),
+            Err(why) => entries.push(Entry {
+                path: raw.to_vec(),
+                meta,
+                kind: EntryKind::Omitted(why),
+            }),
+        }
     }
-    Ok(Fs { variant, entries })
+    Ok(Image {
+        format: format!("SquashFS ({variant})"),
+        entries,
+        problems: Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -149,7 +122,7 @@ mod tests {
     fn reads_files_and_symlinks() {
         let img = sample_image();
         let fs = read(&img, |_| Ok(())).unwrap();
-        assert_eq!(fs.variant, "le_v4_0");
+        assert_eq!(fs.format, "SquashFS (le_v4_0)");
         let find = |p: &[u8]| fs.entries.iter().find(|e| e.path == p).unwrap();
         assert!(matches!(find(b"").kind, EntryKind::Dir));
         assert!(matches!(find(b"etc").kind, EntryKind::Dir));

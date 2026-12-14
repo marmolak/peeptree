@@ -20,7 +20,7 @@ pub enum Kind {
         /// The file this directory unpacks (None for the root), or the
         /// SquashFS image it belongs to.
         of: Option<usize>,
-        /// Owner, mode and time from a SquashFS image.
+        /// Owner, mode and time from an image or archive.
         meta: Option<FsMeta>,
     },
     /// A regular file from the source.
@@ -43,8 +43,8 @@ pub enum Kind {
     /// A short text made by peeptree about node `container`, such as why it
     /// could not be unpacked.
     Note { container: usize, text: String },
-    /// A file inside the SquashFS image in node `container`, decompressed
-    /// into memory.
+    /// A file inside the image or archive (SquashFS, cpio, tar) in node
+    /// `container`, held in memory.
     FsFile {
         container: usize,
         data: Vec<u8>,
@@ -52,7 +52,7 @@ pub enum Kind {
         /// Path inside the image.
         fs_path: Vec<u8>,
     },
-    /// A symbolic link inside a SquashFS image. Never followed by peeptree;
+    /// A symbolic link inside an image or archive. Never followed by peeptree;
     /// an absolute target points outside the view.
     Symlink {
         container: usize,
@@ -62,7 +62,7 @@ pub enum Kind {
     },
 }
 
-pub use crate::squashfs::Meta as FsMeta;
+pub use crate::image::Meta as FsMeta;
 
 /// Where a node's bytes are.
 pub enum Data<'a> {

@@ -6,10 +6,10 @@
 //! always cover the whole file.
 
 use crate::decode;
-use crate::squashfs;
 use crate::tree::FsMeta;
 use crate::tree::{Kind, Tree, ROOT};
 use crate::walk::Found;
+use crate::{cpio, image, squashfs, tarball};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -95,8 +95,8 @@ pub struct Stats {
     pub decoded_incomplete: u64,
     /// Compressed parts that could not be decompressed at all.
     pub decode_failed: u64,
-    /// SquashFS images opened, and what they hold.
-    pub filesystems: u64,
+    /// Images and archives (SquashFS, cpio, tar) opened, and what they hold.
+    pub images: u64,
     pub fs_files: u64,
     pub fs_bytes: u64,
     pub fs_symlinks: u64,
@@ -106,8 +106,8 @@ pub struct Stats {
     pub fs_omitted: u64,
     /// Entries renamed because their name was taken (case folding).
     pub fs_renamed: u64,
-    /// SquashFS images that could not be read.
-    pub fs_failed: u64,
+    /// Images and archives that could not be read.
+    pub images_failed: u64,
     /// Files left out because they are larger than the limit.
     pub too_large: u64,
 }
@@ -129,8 +129,8 @@ fn read_all(found: &Found) -> io::Result<Vec<u8>> {
 
 /// The embedded parts binwalk finds in `data`, plus the gaps between them,
 /// sorted by offset. Nothing when binwalk finds nothing, or only one part
-/// covering the whole file that cannot be decompressed (it would say nothing
-/// new).
+/// covering the whole file that cannot be decompressed or opened (it would
+/// say nothing new).
 pub fn parts(binwalk: &binwalk::Binwalk, data: &[u8]) -> Vec<Part> {
     let total = data.len() as u64;
     // binwalk itself sizes a part it cannot measure up to the next part it
@@ -159,7 +159,11 @@ pub fn parts(binwalk: &binwalk::Binwalk, data: &[u8]) -> Vec<Part> {
         .collect();
     parts.sort_by_key(|p| p.offset);
     let whole = parts.len() == 1 && parts[0].offset == 0 && parts[0].len == total;
-    if parts.is_empty() || (whole && decode::Method::for_signature(&parts[0].name).is_none()) {
+    let opens = |name: &str| {
+        decode::Method::for_signature(name).is_some()
+            || matches!(name, "squashfs" | "cpio" | "tarball")
+    };
+    if parts.is_empty() || (whole && !opens(&parts[0].name)) {
         return Vec::new();
     }
     // Parts may overlap or nest; a gap is what no part covers.
@@ -212,8 +216,8 @@ pub struct PartTree {
     pub part: Part,
     /// None: not a compressed format (or too deep).
     pub decoded: Option<Result<DecodedTree, String>>,
-    /// The files of a SquashFS image.
-    pub fs: Option<Result<squashfs::Fs, String>>,
+    /// The contents of a file system image or archive.
+    pub image: Option<Result<image::Image, String>>,
 }
 
 pub struct DecodedTree {
@@ -282,11 +286,19 @@ fn analyze(bw: &binwalk::Binwalk, data: &[u8], depth: u32, budget: &Budget) -> V
                 let inner = analyze(bw, &decoded.data, depth + 1, budget);
                 Ok(DecodedTree { decoded, inner })
             });
-            let fs = (part.name == "squashfs").then(|| {
-                let input = &data[part.offset as usize..(part.offset + part.len) as usize];
-                squashfs::read(input, |n| budget.take(n))
-            });
-            PartTree { part, decoded, fs }
+            let input = &data[part.offset as usize..(part.offset + part.len) as usize];
+            let take = |n| budget.take(n);
+            let image = match part.name.as_str() {
+                "squashfs" => Some(squashfs::read(input, take)),
+                "cpio" => Some(cpio::read(input, take)),
+                "tarball" => Some(tarball::read(input, take)),
+                _ => None,
+            };
+            PartTree {
+                part,
+                decoded,
+                image,
+            }
         })
         .collect()
 }
@@ -307,38 +319,57 @@ fn new_dir(of: usize, meta: Option<FsMeta>) -> Kind {
     }
 }
 
-/// Show the files of the SquashFS image in node `image` under `dir`.
-fn attach_fs(tree: &mut Tree, dir: usize, image: usize, fs: squashfs::Fs, stats: &mut Stats) {
-    stats.filesystems += 1;
-    // image path -> directory node; entries come parents first
+/// Directory node for `path` inside an image, made (with its parents) if
+/// the image has no entry for it: tar and cpio archives often list only
+/// files.
+fn ensure_dir(
+    tree: &mut Tree,
+    dirs: &mut HashMap<Vec<u8>, usize>,
+    image: usize,
+    path: &[u8],
+) -> usize {
+    if let Some(&d) = dirs.get(path) {
+        return d;
+    }
+    let (parent_path, name) = split_path(path);
+    let parent = ensure_dir(tree, dirs, image, parent_path);
+    let d = match tree.child(parent, name) {
+        Some(c) if matches!(tree.nodes[c].kind, Kind::Dir { .. }) => c,
+        _ => {
+            let shown = tree.free_name(parent, name);
+            tree.add(parent, shown, new_dir(image, None))
+        }
+    };
+    dirs.insert(path.to_vec(), d);
+    d
+}
+
+fn split_path(path: &[u8]) -> (&[u8], &[u8]) {
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(i) => (&path[..i], &path[i + 1..]),
+        None => (&path[..0], path),
+    }
+}
+
+/// Show the contents of the image or archive in node `image` under `dir`.
+fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, stats: &mut Stats) {
+    stats.images += 1;
+    let format = img.format;
+    // image path -> directory node
     let mut dirs: HashMap<Vec<u8>, usize> = HashMap::from([(Vec::new(), dir)]);
-    let mut problems = Vec::new();
-    for e in fs.entries {
-        if e.path.is_empty() {
-            if let Kind::Dir { meta, .. } = &mut tree.nodes[dir].kind {
-                *meta = Some(e.meta);
-            }
-            continue;
-        }
-        let (parent_path, name) = match e.path.iter().rposition(|&b| b == b'/') {
-            Some(i) => (&e.path[..i], &e.path[i + 1..]),
-            None => (&e.path[..0], &e.path[..]),
-        };
-        let Some(&parent) = dirs.get(parent_path) else {
-            problems.push(format!(
-                "{}: its directory is missing in the image",
-                String::from_utf8_lossy(&e.path)
-            ));
-            continue;
-        };
-        // Names that differ only in case collide on macOS: rename, not drop.
-        let shown = tree.free_name(parent, name);
-        if shown.as_bytes() != name {
-            stats.fs_renamed += 1;
-        }
+    let mut problems = img.problems;
+    for e in img.entries {
+        let shown_path = String::from_utf8_lossy(&e.path).into_owned();
         let kind = match e.kind {
-            squashfs::EntryKind::Dir => new_dir(image, Some(e.meta)),
-            squashfs::EntryKind::File(data) => {
+            image::EntryKind::Dir => {
+                // the root, or a directory made before its own entry came
+                let d = ensure_dir(tree, &mut dirs, image, &e.path);
+                if let Kind::Dir { meta, .. } = &mut tree.nodes[d].kind {
+                    *meta = Some(e.meta);
+                }
+                continue;
+            }
+            image::EntryKind::File(data) => {
                 stats.fs_files += 1;
                 stats.fs_bytes += data.len() as u64;
                 Kind::FsFile {
@@ -348,7 +379,7 @@ fn attach_fs(tree: &mut Tree, dir: usize, image: usize, fs: squashfs::Fs, stats:
                     fs_path: e.path.clone(),
                 }
             }
-            squashfs::EntryKind::Symlink(target) => {
+            image::EntryKind::Symlink(target) => {
                 stats.fs_symlinks += 1;
                 Kind::Symlink {
                     container: image,
@@ -357,31 +388,38 @@ fn attach_fs(tree: &mut Tree, dir: usize, image: usize, fs: squashfs::Fs, stats:
                     fs_path: e.path.clone(),
                 }
             }
-            squashfs::EntryKind::Special(what) => {
+            image::EntryKind::Special(what) => {
                 stats.fs_special += 1;
                 problems.push(format!(
-                    "{}: {what}, mode {:o}, owner {}:{} (not shown)",
-                    String::from_utf8_lossy(&e.path),
-                    e.meta.mode,
-                    e.meta.uid,
-                    e.meta.gid
+                    "{shown_path}: {what}, mode {:o}, owner {}:{} (not shown)",
+                    e.meta.mode, e.meta.uid, e.meta.gid
                 ));
                 continue;
             }
-            squashfs::EntryKind::Omitted(why) => {
+            image::EntryKind::Omitted(why) => {
                 stats.fs_omitted += 1;
-                problems.push(format!("{}: {why}", String::from_utf8_lossy(&e.path)));
+                problems.push(format!("{shown_path}: {why}"));
                 continue;
             }
         };
-        let idx = tree.add(parent, shown, kind);
-        if let Kind::Dir { .. } = tree.nodes[idx].kind {
-            dirs.insert(e.path, idx);
+        if e.path.is_empty() {
+            // a file where the root should be: nothing to name it by
+            problems.push("an entry with an empty name (not shown)".into());
+            continue;
         }
+        let (parent_path, name) = split_path(&e.path);
+        let parent = ensure_dir(tree, &mut dirs, image, parent_path);
+        // Names that differ only in case collide on macOS, and archives may
+        // hold a path twice: rename, never drop.
+        let shown = tree.free_name(parent, name);
+        if shown.as_bytes() != name {
+            stats.fs_renamed += 1;
+        }
+        tree.add(parent, shown, kind);
     }
     if !problems.is_empty() {
         let mut text = format!(
-            "{} entries of this SquashFS image are not shown as files:\n",
+            "{} entries of this {format} are not shown as files:\n",
             problems.len()
         );
         for p in problems {
@@ -400,7 +438,7 @@ fn attach_fs(tree: &mut Tree, dir: usize, image: usize, fs: squashfs::Fs, stats:
     }
 }
 
-/// Note in a SquashFS directory listing what is not shown as a file.
+/// Note in an image's directory listing what is not shown as a file.
 pub const NOT_SHOWN: &str = "_not_shown.txt";
 
 /// Name of the decompressed data of `slice_name`: `0x00000000.uimage.out`,
@@ -434,10 +472,10 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                 description: p.description,
             },
         );
-        match pt.fs {
+        match pt.image {
             None => {}
             Some(Err(e)) => {
-                stats.fs_failed += 1;
+                stats.images_failed += 1;
                 let mut name = slice_name.as_bytes().to_vec();
                 name.extend_from_slice(b".unpack_error.txt");
                 let name = tree.free_name(dir, &name);
@@ -446,16 +484,16 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                     name,
                     Kind::Note {
                         container: slice,
-                        text: format!("could not read the SquashFS image: {e}\n"),
+                        text: format!("could not read it as {}: {e}\n", p.name),
                     },
                 );
             }
-            Some(Ok(fs)) => {
+            Some(Ok(img)) => {
                 if let Kind::Slice { description, .. } = &mut tree.nodes[slice].kind {
-                    description.push_str(&format!("; read as SquashFS variant {}", fs.variant));
+                    description.push_str(&format!("; read as {}", img.format));
                 }
                 let sub = add_dir(tree, dir, slice);
-                attach_fs(tree, sub, slice, fs, stats);
+                attach_image(tree, sub, slice, img, stats);
             }
         }
         match pt.decoded {
@@ -672,7 +710,7 @@ mod fs_tests {
         let mut tree = Tree::new(true);
         let dir = tree.add(ROOT, "fs".into(), new_dir(ROOT, None));
         let mut stats = Stats::default();
-        attach_fs(&mut tree, dir, ROOT, fs, &mut stats);
+        attach_image(&mut tree, dir, ROOT, fs, &mut stats);
         let Kind::Dir { children, .. } = &tree.nodes[dir].kind else {
             panic!()
         };

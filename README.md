@@ -117,7 +117,7 @@ router.bin.unpacked/
   `user.peeptree.description` and, inside decompressed data,
   `user.peeptree.cut_from`; for decompressed data
   `user.peeptree.decompressed_from` and `user.peeptree.description`; for
-  files from a SquashFS image `user.peeptree.in_image` and
+  files from an image or archive `user.peeptree.in_image` and
   `user.peeptree.path_in_image`. Read them
   with `xattr -l` (macOS) or `getfattr -d` (Linux).
 - In the manifest, `offset` is the offset in the data the part was cut from:
@@ -148,6 +148,13 @@ router.bin.unpacked/
   (gzip, xz, LZMA, LZO, LZ4, zstd), big endian and vendor variants (AVM,
   Netgear) and SquashFS 3 with LZMA, as in older routers. The variant that
   read the image is noted in the part's description.
+- cpio archives (`newc`, `crc` and `odc`, such as the initramfs built into a
+  Linux kernel) and tar archives (ustar, GNU and pax, such as OpenWrt
+  sysupgrade images and configuration backups) are opened the same way.
+  Hard links get the data of the file they link to; directories an archive
+  does not list are made for the files in them; paths with `..` are not
+  shown. A damaged or cut-off archive shows what was read before the damage.
+- For all of these:
   - Files have the owner, permissions and modification time the image
     records (in the view without write and execute bits; the full mode is in
     the manifest). Their data is decompressed into memory and counts against
@@ -155,12 +162,12 @@ router.bin.unpacked/
   - Symbolic links are shown as symbolic links and never followed by
     peeptree. An absolute target (`/bin/busybox`) points outside the view, to
     the analyst's own system.
-  - Devices, FIFOs and sockets, and files not read because of a limit or an
-    error, are listed in `_not_shown.txt` in the image's directory.
+  - Devices, FIFOs and sockets, and entries not shown because of a limit, an
+    error or a bad path, are listed in `_not_shown.txt` in the image's
+    directory.
   - Names that differ only in case get `~2` on macOS, where names are
-    compared without case.
-  - Files inside the image are not scanned by binwalk.
-- Other archives inside parts (cpio, tar) are not opened yet.
+    compared without case, and so does a path an archive holds twice.
+  - Files inside an image or archive are not scanned by binwalk.
 
 ## Evidence protection
 
