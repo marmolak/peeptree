@@ -29,3 +29,8 @@ backhand = { version = "0.25.5", default-features = false, features = ["xz", "gz
 
 [profile.release]
 lto = true
+
+# Dependencies (binwalk, the decompressors, SQLite) are optimized even in
+# debug builds: the tests that scan damaged firmware run 100 times faster.
+[profile.dev.package."*"]
+opt-level = 2

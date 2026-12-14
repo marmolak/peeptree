@@ -156,9 +156,21 @@ ax53.bin.unpacked/
 - A stream that stops with an error or reaches a limit is kept as far as it
   got; its description in the manifest says so. One that cannot be
   decompressed at all gets `NAME.out_error.txt` instead.
-- No decompressed stream grows beyond `--unpack-max-mib`, and all of them
-  together take at most `--unpack-mem-mib` (default 1024) of memory; they are
-  kept for as long as the view is mounted.
+- Memory, with untrusted data in mind (compression bombs, lying headers):
+  - No decompressed stream grows beyond `--unpack-max-mib` (default 256).
+  - Everything `--unpack` keeps (decompressed streams, files of images and
+    archives, UBI volumes) takes at most `--unpack-mem-mib` (default 1024)
+    together, for as long as the view is mounted. Output is paid for as it
+    is produced, in 64 KiB pieces, and the threads share the budget
+    atomically, so it is not overdrawn.
+  - The files being scanned are read into memory whole; together they take
+    at most `--unpack-max-mib` at a time (more files wait).
+  - xz and LZMA decoders may use at most `--unpack-max-mib`, and no less than
+    128 MiB, for their dictionary; a stream needing more is refused as a limit.
+  - Not counted: the names and metadata of the entries `--unpack` adds, and
+    the `.dts` text of device trees. Peak memory is thus about
+    `--unpack-mem-mib` + `--unpack-max-mib` + the decoders, plus the list of
+    files.
 - binwalk sizes a part it cannot measure up to the next part it trusts; parts
   of low confidence (such as AES or CRC tables) say so in their description.
 - SquashFS images are opened with [backhand](https://github.com/wcampbell0x2a/backhand)
@@ -169,9 +181,12 @@ ax53.bin.unpacked/
 - cpio archives (`newc`, `crc` and `odc`, such as the initramfs built into a
   Linux kernel) and tar archives (ustar, GNU and pax, such as OpenWrt
   sysupgrade images and configuration backups) are opened the same way.
-  Hard links get the data of the file they link to; directories an archive
-  does not list are made for the files in them; paths with `..` are not
-  shown. A damaged or cut-off archive shows what was read before the damage.
+  Hard links get the data of the file they link to (in cpio, a file is its
+  device and inode together); directories an archive does not list are made
+  for the files in them; paths with `..` are not shown. A damaged or cut-off
+  archive shows what was read before the damage. The checksums of the cpio
+  `crc` format are verified; a file that does not match is shown as stored
+  and reported as an error.
 - UBI images (NAND flash firmware, e.g. TP-Link Archer AX53 v2) are taken
   apart into their volumes, shown as `volN.NAME` in `NAME.unpacked`: the
   logical blocks of each volume are put back in order (the newest copy of a
@@ -197,9 +212,17 @@ ax53.bin.unpacked/
     records (in the view without write and execute bits; the full mode is in
     the manifest). Their data is decompressed into memory and counts against
     `--unpack-max-mib` and `--unpack-mem-mib`.
-  - Symbolic links are shown as symbolic links and never followed by
-    peeptree. An absolute target (`/bin/busybox`) points outside the view, to
-    the analyst's own system.
+  - Symbolic links are, by default (`--symlinks text`), shown as small
+    read-only files holding the link's target, e.g. `/bin/busybox`: nothing
+    in the view leads out of it, whatever program opens it. The manifest and
+    the index record them as `symlink` with their `link_target`, and the
+    extended attribute `user.peeptree.symlink_target` holds the target too.
+  - `--symlinks raw` shows them as symbolic links instead. Peeptree never
+    follows them, but the system does when a path is opened (a file
+    manager, a preview, `cat`): an absolute target (`/bin/busybox`), or one
+    with enough `..`, then leads out of the view to the analyst's own files,
+    or to devices such as `/dev/zero`. Use it only when you need links to
+    work.
   - Devices, FIFOs and sockets, and entries not shown because of a limit, an
     error or a bad path, are listed in `_not_shown.txt` in the image's
     directory.
@@ -273,12 +296,19 @@ not complete. Peeptree goes on, but says so everywhere:
   source. Without either, errors go to stderr only.
 - **`kind`:** `error`, or `limit` for what `--unpack-max-mib` and
   `--unpack-mem-mib` left out. Limits are your choice and are listed, but do
-  not make a run incomplete.
+  not make a run incomplete, unless `--strict-limits` is given: then they
+  count like errors (status `INCOMPLETE`, exit status 3, or 2 with
+  `--strict`).
+- **A crash while unpacking** (a bug in one of the parsers, most likely on
+  damaged or hostile data) is caught: nothing found in that file is shown,
+  the file gets `_unpack_error.txt`, the report says so, and the run goes on
+  and ends incomplete.
 - **Status line:** the first line of the manifest and of the report,
   `#peeptree-manifest` (`#peeptree-errors`) with tab-separated
   `version=`, `status=complete` or `status=INCOMPLETE`, `scan_errors=`,
-  `unpack_errors=`, `unpack_limits=` (or `unpack=off`), `source=` and
-  `error_report=`. TSV readers that skip `#` comments read the table as
+  `unpack_errors=`, `unpack_limits=`, `limits=allowed` or
+  `limits=incomplete` (`--strict-limits`) and `symlinks=` (or `unpack=off`),
+  `source=` and `error_report=`. TSV readers that skip `#` comments read the table as
   before.
 - **`--strict`:** an incomplete run does not mount and exits with status 2;
   the manifest and the report are still written.
@@ -295,7 +325,7 @@ peeptree --strict --manifest ~/case/manifest.tsv /mnt/ro ~/case/flat
 
 - **atime:** the mount flags are checked before every directory is read. If the source is neither `ro` nor `noatime`, the tool refuses to continue (override with `--allow-atime`). On Linux, files are also opened with `O_NOATIME` where possible, including when reading signatures.
 - **Mount:** `ro,noexec,nosuid,nodev,noatime` on Linux, `ro` on macOS (the FSKit backend refused further options). More options can be added with `-o`. Writes return `EROFS`. The permissions shown contain only read bits, so nothing can be executed from the view. The original mode is in the manifest.
-- **Consistency:** on open, `dev/ino/size/mtime/ctime` are checked against the snapshot taken during the scan. On a mismatch the open fails with `ESTALE`.
+- **Consistency:** on open, `dev/ino/size/mtime/ctime` are checked against the snapshot taken during the scan. On a mismatch the open fails with `ESTALE`. `--unpack` checks the snapshot before and after reading a file, and the number of bytes read; a file that changed is not unpacked and is reported as an error.
 
 Preparing the source on Linux:
 

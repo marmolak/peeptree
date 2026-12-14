@@ -110,10 +110,10 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    fn sample() -> Vec<u8> {
+    pub fn sample() -> Vec<u8> {
         let mut b = tar::Builder::new(Vec::new());
         let mut add = |path: &str, t: EntryType, data: &[u8], link: Option<&str>| {
             let mut h = tar::Header::new_gnu();

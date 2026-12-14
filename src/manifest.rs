@@ -243,14 +243,21 @@ pub struct Status {
     /// None when --unpack was not used.
     pub unpack_errors: Option<usize>,
     pub unpack_limits: usize,
+    /// --strict-limits: what limits left out counts as missing.
+    pub strict_limits: bool,
+    /// How symlinks in images are shown (--symlinks).
+    pub symlinks: &'static str,
     /// Where the error report is, or None when it went to stderr only.
     pub report: Option<Vec<u8>>,
 }
 
 impl Status {
-    /// Errors (not limits) mean the manifest does not list everything.
+    /// Errors mean the manifest does not list everything; so do limits
+    /// with --strict-limits.
     pub fn complete(&self) -> bool {
-        self.scan_errors == 0 && self.unpack_errors.unwrap_or(0) == 0
+        self.scan_errors == 0
+            && self.unpack_errors.unwrap_or(0) == 0
+            && !(self.strict_limits && self.unpack_limits > 0)
     }
 
     /// The status as key/value pairs, as in the status line.
@@ -274,6 +281,16 @@ impl Status {
             Some(n) => {
                 f.push(("unpack_errors", n.to_string()));
                 f.push(("unpack_limits", self.unpack_limits.to_string()));
+                f.push((
+                    "limits",
+                    if self.strict_limits {
+                        "incomplete"
+                    } else {
+                        "allowed"
+                    }
+                    .into(),
+                ));
+                f.push(("symlinks", self.symlinks.into()));
             }
             None => f.push(("unpack", "off".into())),
         }
@@ -301,8 +318,14 @@ impl Status {
         );
         match self.unpack_errors {
             Some(n) => l.push_str(&format!(
-                "\tunpack_errors={n}\tunpack_limits={}",
-                self.unpack_limits
+                "\tunpack_errors={n}\tunpack_limits={}\tlimits={}\tsymlinks={}",
+                self.unpack_limits,
+                if self.strict_limits {
+                    "incomplete"
+                } else {
+                    "allowed"
+                },
+                self.symlinks
             )),
             None => l.push_str("\tunpack=off"),
         }

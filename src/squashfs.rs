@@ -94,7 +94,7 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use backhand::{FilesystemWriter, NodeHeader};
 

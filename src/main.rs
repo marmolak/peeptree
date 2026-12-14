@@ -21,7 +21,7 @@ mod unpack;
 mod walk;
 
 use clap::{Parser, ValueEnum};
-use flatfs::FlatFs;
+use flatfs::{FlatFs, Symlinks};
 use fuser::{Config, MountOption, SessionACL};
 use rayon::slice::ParallelSliceMut;
 use std::error::Error;
@@ -136,6 +136,16 @@ struct Cli {
     /// written
     #[arg(long)]
     strict: bool,
+    /// Count what --unpack left out because of --unpack-max-mib or
+    /// --unpack-mem-mib as missing too: the run is then incomplete (exit 3,
+    /// or 2 with --strict)
+    #[arg(long)]
+    strict_limits: bool,
+    /// How symbolic links inside images and archives (--unpack) are shown:
+    /// as files holding their target, or as symbolic links (which the system
+    /// follows, possibly out of the view)
+    #[arg(long, value_enum, default_value_t = Symlinks::Text)]
+    symlinks: Symlinks,
     /// Let other users see the mount (needs user_allow_other in /etc/fuse.conf)
     #[arg(long)]
     allow_other: bool,
@@ -431,6 +441,8 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
             .unpack
             .then(|| problems.iter().filter(|p| !p.limit).count()),
         unpack_limits: problems.iter().filter(|p| p.limit).count(),
+        strict_limits: cli.strict_limits,
+        symlinks: cli.symlinks.name(),
         report: report_path
             .as_ref()
             .map(|p| p.as_os_str().as_bytes().to_vec()),
@@ -464,9 +476,17 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     if !status.complete() {
         let unpack_errors = status.unpack_errors.unwrap_or(0);
         eprintln!(
-            "peeptree: INCOMPLETE: {} paths could not be scanned and {} could not be unpacked{}",
+            "peeptree: INCOMPLETE: {} paths could not be scanned and {} could not be unpacked{}{}",
             status.scan_errors,
             unpack_errors,
+            if status.strict_limits {
+                format!(
+                    ", {} left out by limits (--strict-limits)",
+                    status.unpack_limits
+                )
+            } else {
+                String::new()
+            },
             match &report_path {
                 Some(p) => format!(" (see {})", p.display()),
                 None => String::new(),
@@ -490,7 +510,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         return Ok(code);
     }
     let config = mount_config(&cli, &source);
-    mount(tree, store, &mountpoint, &config, signals)?;
+    mount(tree, store, cli.symlinks, &mountpoint, &config, signals)?;
     Ok(code)
 }
 
@@ -806,12 +826,13 @@ fn describe(config: &Config) -> String {
 fn mount(
     tree: tree::Tree,
     store: Option<store::Store>,
+    symlinks: Symlinks,
     mountpoint: &Path,
     config: &Config,
     signals: std::sync::mpsc::Receiver<()>,
 ) -> Result<(), Box<dyn Error>> {
     let described = describe(config);
-    let fs = FlatFs::new(tree, store);
+    let fs = FlatFs::new(tree, store, symlinks);
     let session = match fuser::spawn_mount(fs, mountpoint, config) {
         Ok(s) => s,
         Err(e) => {

@@ -22,6 +22,27 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// Content never changes while mounted, so the kernel may cache for long.
 const TTL: Duration = Duration::from_secs(24 * 3600);
 
+/// How symbolic links found in images and archives are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum Symlinks {
+    /// As a small read-only file holding the link's target: nothing can
+    /// lead out of the view, whatever opens it
+    Text,
+    /// As symbolic links. The system follows them when a path is opened:
+    /// an absolute or `..` target leads out of the view, to the analyst's
+    /// own files
+    Raw,
+}
+
+impl Symlinks {
+    pub fn name(self) -> &'static str {
+        match self {
+            Symlinks::Text => "text",
+            Symlinks::Raw => "raw",
+        }
+    }
+}
+
 /// An open file: the original, and which part of it this node shows.
 struct Open {
     file: File,
@@ -48,16 +69,33 @@ pub struct FlatFs {
     handles: Mutex<HashMap<u64, Arc<Open>>>,
     next_fh: AtomicU64,
     mounted_at: SystemTime,
+    symlinks: Symlinks,
 }
 
 impl FlatFs {
-    pub fn new(tree: Tree, store: Option<Store>) -> Self {
+    pub fn new(tree: Tree, store: Option<Store>, symlinks: Symlinks) -> Self {
         Self {
             tree,
             store,
             handles: Mutex::new(HashMap::new()),
             next_fh: AtomicU64::new(1),
             mounted_at: SystemTime::now(),
+            symlinks,
+        }
+    }
+
+    /// A symlink shown as a file of its target (--symlinks text).
+    fn as_text(&self, kind: &Kind) -> bool {
+        self.symlinks == Symlinks::Text && matches!(kind, Kind::Symlink { .. })
+    }
+
+    /// Where the bytes of a node are, a symlink shown as text included.
+    fn data(&self, idx: usize) -> Option<Data<'_>> {
+        match &self.tree.nodes.get(idx)?.kind {
+            Kind::Symlink { target, .. } if self.symlinks == Symlinks::Text => {
+                Some(Data::Mem(target))
+            }
+            _ => self.tree.data(idx),
         }
     }
 
@@ -108,6 +146,9 @@ impl FlatFs {
                 ));
             }
             Kind::FsFile { fs_path, .. } | Kind::Symlink { fs_path, .. } => {
+                if let Kind::Symlink { target, .. } = &self.tree.nodes[idx].kind {
+                    out.push(("user.peeptree.symlink_target", target.clone()));
+                }
                 if let Some(image) = self.image_of(idx) {
                     out.push(("user.peeptree.in_image", self.tree.path(image)));
                 }
@@ -212,7 +253,13 @@ impl FlatFs {
                 fs_attr(ino, meta, data.len() as u64, FileType::RegularFile)
             }
             Kind::Symlink { target, meta, .. } => {
-                fs_attr(ino, meta, target.len() as u64, FileType::Symlink)
+                let kind = match self.symlinks {
+                    Symlinks::Text => FileType::RegularFile,
+                    Symlinks::Raw => FileType::Symlink,
+                };
+                let mut attr = fs_attr(ino, meta, target.len() as u64, kind);
+                attr.perm = 0o444;
+                attr
             }
             Kind::Dir {
                 meta: Some(meta), ..
@@ -411,7 +458,9 @@ impl Filesystem for FlatFs {
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
         match self.idx(ino).map(|i| &self.tree.nodes[i].kind) {
-            Some(Kind::Symlink { target, .. }) => reply.data(target),
+            Some(Kind::Symlink { target, .. }) if self.symlinks == Symlinks::Raw => {
+                reply.data(target)
+            }
             Some(_) => reply.error(Errno::EINVAL),
             None => reply.error(Errno::ENOENT),
         }
@@ -452,8 +501,9 @@ impl Filesystem for FlatFs {
                 1 => reply.add(ino_of(parent), next, FileType::Directory, ".."),
                 _ => {
                     let child = children[pos - 2];
-                    let kind = match self.tree.nodes[child].kind {
+                    let kind = match &self.tree.nodes[child].kind {
                         Kind::Dir { .. } => FileType::Directory,
+                        k if self.as_text(k) => FileType::RegularFile,
                         Kind::Symlink { .. } => FileType::Symlink,
                         _ => FileType::RegularFile,
                     };
@@ -484,7 +534,7 @@ impl Filesystem for FlatFs {
                 None => reply.error(Errno::ENOENT),
             };
         };
-        let (found, base, len) = match self.tree.data(idx) {
+        let (found, base, len) = match self.data(idx) {
             None => return reply.error(Errno::EISDIR),
             // In memory: read straight from the tree, no handle needed.
             Some(Data::Mem(_)) => return reply.opened(FileHandle(0), FopenFlags::empty()),
@@ -505,7 +555,7 @@ impl Filesystem for FlatFs {
         reply: ReplyData,
     ) {
         if fh.0 == 0 {
-            return match self.idx(ino).and_then(|i| self.tree.data(i)) {
+            return match self.idx(ino).and_then(|i| self.data(i)) {
                 Some(Data::Mem(bytes)) => reply.data(mem_read(bytes, offset, size)),
                 _ => reply.error(Errno::EBADF),
             };
@@ -608,11 +658,41 @@ mod tests {
 
     #[test]
     fn root_is_inode_one() {
-        let fs = FlatFs::new(Tree::new(false), None);
+        let fs = FlatFs::new(Tree::new(false), None, Symlinks::Text);
         assert_eq!(fs.idx(INodeNo(1)), Some(ROOT));
         assert_eq!(fs.idx(INodeNo(0)), None);
         assert_eq!(fs.idx(INodeNo(2)), None);
         assert!(matches!(fs.tree.nodes[ROOT].kind, Kind::Dir { .. }));
         assert_eq!(fs.attr(ROOT).kind, FileType::Directory);
+    }
+
+    #[test]
+    fn symlinks_as_text_or_raw() {
+        let mut tree = Tree::new(false);
+        let link = tree.add(
+            ROOT,
+            "passwd".into(),
+            Kind::Symlink {
+                container: ROOT,
+                target: b"/etc/shadow".to_vec(),
+                meta: FsMeta {
+                    mode: 0o777,
+                    uid: 0,
+                    gid: 0,
+                    mtime: 0,
+                },
+                fs_path: b"etc/passwd".to_vec(),
+            },
+        );
+        let fs = FlatFs::new(tree, None, Symlinks::Text);
+        let a = fs.attr(link);
+        assert_eq!((a.kind, a.perm, a.size), (FileType::RegularFile, 0o444, 11));
+        match fs.data(link) {
+            Some(Data::Mem(b)) => assert_eq!(b, b"/etc/shadow"),
+            _ => panic!("no text"),
+        }
+        let fs = FlatFs::new(fs.tree, None, Symlinks::Raw);
+        assert_eq!(fs.attr(link).kind, FileType::Symlink);
+        assert!(fs.data(link).is_none());
     }
 }

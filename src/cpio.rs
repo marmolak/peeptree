@@ -8,6 +8,8 @@ use std::collections::HashMap;
 const TRAILER: &[u8] = b"TRAILER!!!";
 
 struct Header {
+    /// The file's identity is the device and inode together.
+    dev: u64,
     ino: u64,
     mode: u32,
     uid: u32,
@@ -16,6 +18,8 @@ struct Header {
     mtime: u32,
     size: usize,
     namesize: usize,
+    /// "crc" format: the sum of the file's bytes.
+    check: Option<u32>,
     /// Header length, and the alignment of name and data (4 for newc).
     len: usize,
     align: usize,
@@ -28,10 +32,11 @@ fn field(bytes: &[u8], radix: u32) -> Result<u64, String> {
 
 fn header(d: &[u8]) -> Result<Header, String> {
     match d.get(..6) {
-        Some(b"070701") | Some(b"070702") => {
+        Some(magic @ (b"070701" | b"070702")) => {
             let h = d.get(..110).ok_or("truncated header")?;
             let f = |i: usize| field(&h[6 + 8 * i..14 + 8 * i], 16);
             Ok(Header {
+                dev: (f(7)? << 32) | f(8)?,
                 ino: f(0)?,
                 mode: f(1)? as u32,
                 uid: f(2)? as u32,
@@ -40,6 +45,10 @@ fn header(d: &[u8]) -> Result<Header, String> {
                 mtime: f(5)? as u32,
                 size: f(6)? as usize,
                 namesize: f(11)? as usize,
+                check: (magic == b"070702")
+                    .then(|| f(12))
+                    .transpose()?
+                    .map(|c| c as u32),
                 len: 110,
                 align: 4,
             })
@@ -48,6 +57,7 @@ fn header(d: &[u8]) -> Result<Header, String> {
             let h = d.get(..76).ok_or("truncated header")?;
             let f = |a: usize, b: usize| field(&h[a..b], 8);
             Ok(Header {
+                dev: f(6, 12)?,
                 ino: f(12, 18)?,
                 mode: f(18, 24)? as u32,
                 uid: f(24, 30)? as u32,
@@ -56,6 +66,7 @@ fn header(d: &[u8]) -> Result<Header, String> {
                 mtime: f(48, 59)? as u32,
                 namesize: f(59, 65)? as usize,
                 size: f(65, 76)? as usize,
+                check: None,
                 len: 76,
                 align: 1,
             })
@@ -79,7 +90,8 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
     };
     let mut entries = Vec::new();
     // newc stores a hard-linked file's data only with its last link
-    let mut links: HashMap<u64, Vec<usize>> = HashMap::new();
+    // (device, inode) -> entries
+    let mut links: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
     let mut problems = Vec::new();
     let mut pos = 0;
     loop {
@@ -136,7 +148,17 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
             0o120000 => EntryKind::Symlink(body.to_vec()),
             0o100000 => {
                 if h.nlink > 1 && h.ino != 0 {
-                    links.entry(h.ino).or_default().push(entries.len());
+                    links.entry((h.dev, h.ino)).or_default().push(entries.len());
+                }
+                if let Some(stored) = h.check {
+                    let sum = body.iter().fold(0u32, |s, &b| s.wrapping_add(b as u32));
+                    if sum != stored {
+                        problems.push(format!(
+                            "{}: the data does not match the archive's checksum (stored \
+                             {stored:#010x}, computed {sum:#010x}); shown as stored",
+                            String::from_utf8_lossy(&path)
+                        ));
+                    }
                 }
                 match take(body.len() as u64) {
                     Ok(()) => EntryKind::File(body.to_vec()),
@@ -187,8 +209,23 @@ pub mod tests {
 
     /// One newc entry.
     pub fn newc(name: &str, mode: u32, ino: u32, nlink: u32, data: &[u8]) -> Vec<u8> {
+        entry("070701", name, mode, ino, nlink, 0, 0, data)
+    }
+
+    /// One newc or crc entry, on device 0:`dev`, with checksum `check`.
+    #[allow(clippy::too_many_arguments)]
+    fn entry(
+        magic: &str,
+        name: &str,
+        mode: u32,
+        ino: u32,
+        nlink: u32,
+        dev: u32,
+        check: u32,
+        data: &[u8],
+    ) -> Vec<u8> {
         let mut out = format!(
-            "070701{ino:08X}{mode:08X}{:08X}{:08X}{nlink:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}",
+            "{magic}{ino:08X}{mode:08X}{:08X}{:08X}{nlink:08X}{:08X}{:08X}{:08X}{dev:08X}{:08X}{:08X}{:08X}{check:08X}",
             0,
             0,
             1_700_000_000u32,
@@ -196,9 +233,7 @@ pub mod tests {
             0,
             0,
             0,
-            0,
             name.len() + 1,
-            0
         )
         .into_bytes();
         out.extend_from_slice(name.as_bytes());
@@ -269,5 +304,49 @@ pub mod tests {
         let img = read(&a[..400], |_| Ok(())).unwrap();
         assert!(!img.entries.is_empty());
         assert!(img.problems[0].contains("damaged"), "{:?}", img.problems);
+    }
+
+    #[test]
+    fn hard_links_are_told_apart_by_device() {
+        let mut a = Vec::new();
+        // inode 9 on two devices: not links of each other
+        a.extend(entry("070701", "x", 0o100644, 9, 2, 1, 0, b""));
+        a.extend(entry("070701", "y", 0o100644, 9, 2, 2, 0, b"other device"));
+        a.extend(newc(TRAILER_STR, 0, 0, 1, b""));
+        let img = read(&a, |_| Ok(())).unwrap();
+        assert!(matches!(&img.entries[0].kind, EntryKind::File(d) if d.is_empty()));
+    }
+
+    #[test]
+    fn crc_format_checksums_are_verified() {
+        let sum = |d: &[u8]| d.iter().map(|&b| b as u32).sum::<u32>();
+        let mut a = Vec::new();
+        a.extend(entry(
+            "070702",
+            "good",
+            0o100644,
+            1,
+            1,
+            0,
+            sum(b"abc"),
+            b"abc",
+        ));
+        a.extend(entry(
+            "070702",
+            "bad",
+            0o100644,
+            2,
+            1,
+            0,
+            sum(b"abc"),
+            b"abd",
+        ));
+        a.extend(entry("070702", TRAILER_STR, 0, 0, 1, 0, 0, b""));
+        let img = read(&a, |_| Ok(())).unwrap();
+        assert_eq!(img.format, "cpio (crc)");
+        assert_eq!(img.problems.len(), 1, "{:?}", img.problems);
+        assert!(img.problems[0].starts_with("bad: the data does not match"));
+        // still shown, as stored
+        assert!(matches!(&img.entries[1].kind, EntryKind::File(d) if d == b"abd"));
     }
 }

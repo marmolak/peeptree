@@ -5,7 +5,7 @@
 //! between parts that binwalk does not identify are shown too, so the parts
 //! always cover the whole file.
 
-use crate::decode;
+use crate::decode::{self, Failure};
 use crate::tree::FsMeta;
 use crate::tree::{Kind, Tree, ROOT};
 use crate::walk::Found;
@@ -17,6 +17,7 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex};
 
 pub struct Part {
     pub offset: u64,
@@ -97,21 +98,6 @@ pub struct Problem {
     pub message: String,
 }
 
-/// Why something could not be done, and whether only a limit stopped it.
-pub struct Failure {
-    pub message: String,
-    pub limit: bool,
-}
-
-impl From<String> for Failure {
-    fn from(message: String) -> Self {
-        Failure {
-            message,
-            limit: false,
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct Stats {
     /// Files scanned.
@@ -153,15 +139,24 @@ pub struct Stats {
     pub problems: Vec<Problem>,
 }
 
-/// Read the whole file, refusing to go on if it changed since the scan.
+/// Read the whole file, refusing to go on if it changed since the scan or
+/// while it was read.
 fn read_all(found: &Found) -> io::Result<Vec<u8>> {
-    let file = crate::ro::open_readonly(&found.path)?;
+    let mut file = crate::ro::open_readonly(&found.path)?;
     let then = &found.meta;
     if !then.same_file(&file.metadata()?) {
         return Err(io::Error::other("changed since the scan"));
     }
-    let mut data = Vec::with_capacity(then.len() as usize);
-    file.take(then.len()).read_to_end(&mut data)?;
+    let len = then.len();
+    let mut data = Vec::with_capacity(len as usize);
+    // one byte more than expected tells whether it grew
+    (&mut file).take(len + 1).read_to_end(&mut data)?;
+    if data.len() as u64 != len || !then.same_file(&file.metadata()?) {
+        return Err(io::Error::other(format!(
+            "changed while it was read ({} bytes read, {len} expected)",
+            data.len()
+        )));
+    }
     Ok(data)
 }
 
@@ -340,42 +335,118 @@ pub struct DecodedTree {
 
 /// Memory all decompressed data may take together.
 struct Budget {
+    /// Bytes that decompressed and unpacked data may still take. Data kept
+    /// in the view is never given back.
     left: AtomicU64,
     per_stream: u64,
+    /// Whole files held while they are scanned: at most `per_stream` bytes
+    /// together, unless one file alone is larger.
+    inputs: Gate,
 }
 
 impl Budget {
-    fn allowance(&self) -> u64 {
-        self.left.load(Relaxed).min(self.per_stream)
+    fn new(per_stream: u64, total: u64) -> Self {
+        Budget {
+            left: AtomicU64::new(total),
+            per_stream,
+            inputs: Gate {
+                held: Mutex::new(0),
+                freed: Condvar::new(),
+                cap: per_stream,
+            },
+        }
     }
 
-    /// Reserve `n` bytes for one file, or say why not.
+    /// Reserve `n` bytes for one file, or say why not. Checking and
+    /// reserving are one atomic step, so threads cannot overdraw together.
     fn take(&self, n: u64) -> Result<(), String> {
         if n > self.per_stream {
             return Err(format!(
-                "not read: larger than --unpack-max-mib ({} MiB)",
+                "larger than --unpack-max-mib ({} MiB)",
                 self.per_stream >> 20
             ));
         }
-        if n > self.left.load(Relaxed) {
-            return Err(
-                "not read: the memory limit for --unpack (--unpack-mem-mib) is used up".into(),
-            );
-        }
-        self.spend(n);
-        Ok(())
-    }
-
-    fn spend(&self, n: u64) {
         // (fetch_update is deprecated in new Rust, try_update missing in older)
         let mut left = self.left.load(Relaxed);
-        while let Err(now) =
-            self.left
-                .compare_exchange_weak(left, left.saturating_sub(n), Relaxed, Relaxed)
-        {
-            left = now;
+        loop {
+            let Some(rest) = left.checked_sub(n) else {
+                return Err("the memory limit for --unpack (--unpack-mem-mib) is used up".into());
+            };
+            match self
+                .left
+                .compare_exchange_weak(left, rest, Relaxed, Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(now) => left = now,
+            }
         }
     }
+}
+
+/// Lets files be held in memory only while the bytes held together stay
+/// within `cap` (a file alone is always let in).
+struct Gate {
+    held: Mutex<u64>,
+    freed: Condvar,
+    cap: u64,
+}
+
+struct Held<'a> {
+    gate: &'a Gate,
+    n: u64,
+}
+
+impl Gate {
+    fn enter(&self, n: u64) -> Held<'_> {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        while *held > 0 && held.saturating_add(n) > self.cap {
+            held = self.freed.wait(held).unwrap_or_else(|e| e.into_inner());
+        }
+        *held += n;
+        Held { gate: self, n }
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let mut held = self.gate.held.lock().unwrap_or_else(|e| e.into_inner());
+        *held -= self.n;
+        self.gate.freed.notify_all();
+    }
+}
+
+/// Read and scan one file. A panic in any of the parsers (a bug, most
+/// likely on damaged or hostile data) is caught and reported as an error of
+/// this file, so that the run still finishes with a manifest and report.
+fn scan_file(
+    found: &Found,
+    budget: &Budget,
+    scan: impl FnOnce(&[u8]) -> Vec<PartTree>,
+) -> io::Result<Vec<PartTree>> {
+    let _held = budget.inputs.enter(found.meta.len());
+    let data = read_all(found)?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan(&data))).map_err(|e| {
+        let what = e
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| e.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        io::Error::other(format!(
+            "the scan crashed ({what}); nothing found in this file is shown. This is a bug \
+                 in peeptree, please report it"
+        ))
+    })
+}
+
+/// The bytes of `part` in `data`; never out of range, whatever the part says.
+fn bytes_of<'a>(data: &'a [u8], part: &Part) -> &'a [u8] {
+    let start = usize::try_from(part.offset)
+        .unwrap_or(usize::MAX)
+        .min(data.len());
+    let end = usize::try_from(part.offset.saturating_add(part.len))
+        .unwrap_or(usize::MAX)
+        .clamp(start, data.len());
+    &data[start..end]
 }
 
 /// Find the parts of `data`, decompress those that are compressed and look
@@ -409,23 +480,12 @@ fn part_tree(
     budget: &Budget,
 ) -> PartTree {
     let method = decode::Method::for_signature(&part.name).filter(|_| depth < MAX_DEPTH);
+    let input = bytes_of(data, &part);
     let decoded = method.map(|m| {
-        let input = &data[part.offset as usize..(part.offset + part.len) as usize];
-        let allowed = budget.allowance();
-        if allowed == 0 {
-            return Err(Failure {
-                message: "not decompressed: the memory limit for --unpack (--unpack-mem-mib) \
-                          is used up"
-                    .into(),
-                limit: true,
-            });
-        }
-        let decoded = decode::decode(m, input, allowed)?;
-        budget.spend(decoded.data.len() as u64);
+        let decoded = decode::decode(m, input, budget.per_stream, &|n| budget.take(n))?;
         let inner = analyze(bw, &decoded.data, depth + 1, budget);
         Ok(DecodedTree { decoded, inner })
     });
-    let input = &data[part.offset as usize..(part.offset + part.len) as usize];
     let take = |n| budget.take(n);
     let image = match part.name.as_str() {
         "squashfs" => Some(squashfs::read(input, take)),
@@ -600,7 +660,7 @@ fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, st
     }
     if !problems.is_empty() {
         let mut text = format!(
-            "{} entries of this {format} are not shown as files:\n",
+            "{} problems with this {format} (entries not shown, or shown with a warning):\n",
             problems.len()
         );
         for p in problems {
@@ -934,10 +994,7 @@ impl Unpacker {
     pub fn new(max_size: u64, mem_limit: u64) -> Self {
         Unpacker {
             binwalk: binwalk::Binwalk::new(),
-            budget: Budget {
-                left: AtomicU64::new(mem_limit),
-                per_stream: max_size,
-            },
+            budget: Budget::new(max_size, mem_limit),
             // Each scan holds a whole file in memory; a few at a time is plenty.
             pool: rayon::ThreadPoolBuilder::new()
                 .num_threads(rayon::current_num_threads().min(4))
@@ -982,7 +1039,7 @@ impl Unpacker {
         let (bw, budget) = (&self.binwalk, &self.budget);
         let results: Vec<io::Result<Vec<PartTree>>> = self.pool.install(|| {
             todo.par_iter()
-                .map(|c| read_all(&c.found).map(|data| analyze(bw, &data, 0, budget)))
+                .map(|c| scan_file(&c.found, budget, |data| analyze(bw, data, 0, budget)))
                 .collect()
         });
         for (c, result) in todo.into_iter().zip(results) {
@@ -1026,6 +1083,10 @@ fn add_root_dir(tree: &mut Tree, of: usize, root_taken: &dyn Fn(&[u8]) -> bool) 
     let dir_name = tree.free_name_with(ROOT, &wanted, root_taken);
     tree.add(ROOT, dir_name, new_dir(of, None))
 }
+
+#[cfg(test)]
+#[path = "hostile.rs"]
+mod hostile;
 
 #[cfg(test)]
 mod tests {

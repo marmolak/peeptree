@@ -207,12 +207,12 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
-    const PEB: usize = 16 << 10;
+    pub const PEB: usize = 16 << 10;
     const VID: usize = 512;
-    const DATA: usize = 2048;
+    pub const DATA: usize = 2048;
 
     fn seal(h: &mut [u8]) {
         let c = ubi_crc(&h[..60]);
@@ -220,7 +220,7 @@ mod tests {
     }
 
     /// One physical block holding `lnum` of volume `vol`.
-    fn block(vol: u32, lnum: u32, sqnum: u64, dynamic: bool, payload: &[u8]) -> Vec<u8> {
+    pub fn block(vol: u32, lnum: u32, sqnum: u64, dynamic: bool, payload: &[u8]) -> Vec<u8> {
         let mut b = vec![0xFFu8; PEB];
         let ec = &mut b[..HDR_LEN];
         ec.fill(0);
@@ -243,7 +243,7 @@ mod tests {
         b
     }
 
-    fn layout(names: &[(u32, &str)]) -> Vec<u8> {
+    pub fn layout(names: &[(u32, &str)]) -> Vec<u8> {
         let mut l = vec![0u8; LAYOUT_RECORD * 128];
         for (id, name) in names {
             let r = &mut l[*id as usize * LAYOUT_RECORD..][..LAYOUT_RECORD];

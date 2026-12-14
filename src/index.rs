@@ -200,6 +200,8 @@ mod tests {
             scan_errors: 0,
             unpack_errors: None,
             unpack_limits: 0,
+            strict_limits: false,
+            symlinks: "text",
             report: None,
         };
         let rows = vec![row(2, b"a.png", "file"), row(3, b"bad\xff", "file")];

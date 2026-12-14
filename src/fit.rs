@@ -12,6 +12,11 @@ const PROP: u32 = 3;
 const NOP: u32 = 4;
 const END: u32 = 9;
 
+/// Nodes nested deeper than this are refused: real device trees stay well
+/// below ten levels, and a hostile one must not exhaust the stack (the tree
+/// is written out, and freed, recursively).
+const MAX_NODE_DEPTH: usize = 64;
+
 pub struct FitImage {
     /// Node name under /images, e.g. "kernel@1".
     pub name: String,
@@ -76,8 +81,17 @@ fn parse(data: &[u8]) -> Result<(Node, usize), String> {
     let total = be32(data, 4).ok_or_else(short)? as usize;
     let off_struct = be32(data, 8).ok_or_else(short)? as usize;
     let off_strings = be32(data, 12).ok_or_else(short)? as usize;
+    // Read only what the header says the tree takes (all there is when the
+    // data is cut short); property values are ranges of this.
+    let data = &data[..total.min(data.len())];
+    // the strings block's size is in the header since version 3
+    let strings_end = be32(data, 32)
+        .filter(|_| be32(data, 20).is_some_and(|v| v >= 3))
+        .and_then(|n| off_strings.checked_add(n as usize))
+        .filter(|&end| end <= data.len())
+        .unwrap_or(data.len());
     let strings = data
-        .get(off_strings..)
+        .get(off_strings..strings_end)
         .ok_or("strings block out of range")?;
     let past_end = || "structure runs past the end".to_string();
 
@@ -89,6 +103,9 @@ fn parse(data: &[u8]) -> Result<(Node, usize), String> {
         pos += 4;
         match token {
             BEGIN_NODE => {
+                if stack.len() >= MAX_NODE_DEPTH {
+                    return Err(format!("nodes nested deeper than {MAX_NODE_DEPTH} levels"));
+                }
                 let name = cstr(data.get(pos..).ok_or_else(past_end)?);
                 pos = align4(pos + name.len() + 1);
                 stack.push(Node {
@@ -144,18 +161,20 @@ pub fn images(data: &[u8]) -> Result<Vec<FitImage>, String> {
             None => {
                 // external data, after the tree or at an absolute position
                 let size = get("data-size").and_then(number);
-                let start = get("data-offset")
-                    .and_then(number)
-                    .map(|o| align4(total) as u64 + o)
-                    .or_else(|| get("data-position").and_then(number));
+                let start = match get("data-offset").and_then(number) {
+                    Some(o) => (align4(total) as u64).checked_add(o),
+                    None => get("data-position").and_then(number),
+                };
                 match (start, size) {
                     (Some(s), Some(n)) => (s, n),
                     _ => continue,
                 }
             }
         };
-        if offset + len > data.len() as u64 {
-            continue;
+        // the sizes come from the data: they may be anything
+        match offset.checked_add(len) {
+            Some(end) if end <= data.len() as u64 => {}
+            _ => continue,
         }
         let name = &node.name;
         let mut description = format!("FIT image \"{name}\"");
@@ -407,5 +426,99 @@ pub mod tests {
         fit[at] = b'x';
         assert!(images(&fit).is_err());
         assert!(images(b"not a tree").is_err());
+    }
+
+    #[test]
+    fn huge_external_offsets_are_skipped_not_a_panic() {
+        // An image claiming data at 2^64 - 16, 32 bytes long: the end
+        // wraps around to 16, which once passed the range check.
+        let mut strings: Vec<u8> = Vec::new();
+        let mut name_off = |n: &str| {
+            let at = strings.len() as u32;
+            strings.extend_from_slice(n.as_bytes());
+            strings.push(0);
+            at
+        };
+        let (pos, size) = (name_off("data-position"), name_off("data-size"));
+        let mut st: Vec<u8> = Vec::new();
+        for name in ["", "images", "evil"] {
+            st.extend(BEGIN_NODE.to_be_bytes());
+            st.extend(name.as_bytes());
+            st.push(0);
+            while !st.len().is_multiple_of(4) {
+                st.push(0);
+            }
+        }
+        for (off, v) in [(pos, u64::MAX - 15), (size, 32)] {
+            st.extend(PROP.to_be_bytes());
+            st.extend(8u32.to_be_bytes());
+            st.extend(off.to_be_bytes());
+            st.extend(v.to_be_bytes());
+        }
+        for _ in 0..3 {
+            st.extend(END_NODE.to_be_bytes());
+        }
+        st.extend(END.to_be_bytes());
+        let mut fit = Vec::new();
+        let off_struct = 40 + 16;
+        let off_strings = off_struct + st.len();
+        let total = off_strings + strings.len();
+        for v in [
+            MAGIC,
+            total as u32,
+            off_struct as u32,
+            off_strings as u32,
+            40,
+            17,
+            16,
+            0,
+        ] {
+            fit.extend(v.to_be_bytes());
+        }
+        fit.extend((strings.len() as u32).to_be_bytes());
+        fit.extend((st.len() as u32).to_be_bytes());
+        fit.extend([0u8; 16]);
+        fit.extend(&st);
+        fit.extend(&strings);
+        fit.extend([0u8; 64]);
+        assert!(images(&fit).unwrap().is_empty());
+        assert!(extent(&fit).is_some());
+    }
+
+    #[test]
+    fn deep_nesting_is_refused() {
+        // 100,000 nested nodes: would overflow the stack if written out
+        let depth = 100_000;
+        let mut st: Vec<u8> = Vec::new();
+        for _ in 0..depth {
+            st.extend(BEGIN_NODE.to_be_bytes());
+            st.extend([0u8; 4]);
+        }
+        for _ in 0..depth {
+            st.extend(END_NODE.to_be_bytes());
+        }
+        st.extend(END.to_be_bytes());
+        let off_struct = 40 + 16;
+        let total = off_struct + st.len();
+        let mut dt = Vec::new();
+        for v in [
+            MAGIC,
+            total as u32,
+            off_struct as u32,
+            total as u32,
+            40,
+            17,
+            16,
+            0,
+            0,
+        ] {
+            dt.extend(v.to_be_bytes());
+        }
+        dt.extend((st.len() as u32).to_be_bytes());
+        dt.extend([0u8; 16]);
+        dt.extend(&st);
+        let e = to_dts(&dt).err().unwrap();
+        assert!(e.contains("deeper"), "{e}");
+        assert!(images(&dt).is_err());
     }
 }
