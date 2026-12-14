@@ -1,5 +1,12 @@
 # Peeptree
 
+```
+  [0x7F]  ///////////  P E E P T R E E  ///////////  [0x01]
+  ============================================================
+     >>> RECURSIVE SCAN :: FLAT VIEW :: READ-ONLY MOUNT <<<
+  ============================================================
+```
+
 A read-only, flat view of a whole directory tree over FUSE, made for forensic browsing.
 
 ```
