@@ -1,9 +1,9 @@
-# flatmount
+# Peeptree
 
 Read-only plochý pohled na celý adresářový strom přes FUSE. Je určený pro forenzní procházení.
 
 ```
-flatmount [VOLBY] <SOURCE> [MOUNTPOINT]
+peeptree [VOLBY] <SOURCE> [MOUNTPOINT]
 ```
 
 - Paralelně (rayon) projde `SOURCE` a všechny jeho podadresáře. Každý běžný soubor ukáže přímo v `MOUNTPOINT`.
@@ -18,15 +18,15 @@ flatmount [VOLBY] <SOURCE> [MOUNTPOINT]
   Pokud jméno není jednoznačné ani tak (např. `a/1/large.jpg` a `b/1/large.jpg`), přidá se hash: `1__large~1a2b3c4d.jpg`. Vygenerované jméno nikdy nepřebije skutečný soubor stejného jména. Příliš dlouhé cesty se zkracují zleva, takže jméno souboru zůstane celé.
 - `--manifest FILE` zapíše TSV s mapováním `jméno → původní cesta, size, mode, uid, gid, mtime, ctime, dev, ino, nlink, content_type`. Soubor nesmí existovat a nesmí ležet uvnitř zdroje. Bez `MOUNTPOINT` se manifest vypíše na stdout (dry run).
 - Symlinky, FIFO, sockety a zařízení se přeskakují (počty jsou v souhrnu). Symlinky se nikdy nenásledují.
-- Odpojení: Ctrl-C v terminálu, kde flatmount běží.
+- Odpojení: Ctrl-C v terminálu, kde peeptree běží.
 
 ## Filtrování
 
 ```sh
-flatmount -t images,videos /src /mnt/flat            # předpřipravené skupiny, podle přípony
-flatmount -t images -e e01,tar.gz /src /mnt/flat     # skupiny + vlastní přípony
-flatmount -t images,videos -m any /src /mnt/flat     # podle přípony NEBO obsahu
-flatmount --list-types                               # vypíše skupiny a jejich přípony
+peeptree -t images,videos /src /mnt/flat            # předpřipravené skupiny, podle přípony
+peeptree -t images -e e01,tar.gz /src /mnt/flat     # skupiny + vlastní přípony
+peeptree -t images,videos -m any /src /mnt/flat     # podle přípony NEBO obsahu
+peeptree --list-types                               # vypíše skupiny a jejich přípony
 ```
 
 - **Skupiny:** `images`, `videos`, `audio`, `documents`, `archives`. Volby `-t` a `-e` se sčítají.
@@ -53,7 +53,7 @@ Příprava zdroje na Linuxu:
 ```sh
 sudo mount --bind /evidence /mnt/ro
 sudo mount -o remount,bind,ro,noatime /mnt/ro
-flatmount --manifest ~/case/manifest.tsv /mnt/ro ~/case/flat
+peeptree --manifest ~/case/manifest.tsv /mnt/ro ~/case/flat
 ```
 
 Na macOS obraz připojte jen pro čtení, například `hdiutil attach -readonly -nobrowse image.dmg`.

@@ -85,7 +85,7 @@ struct Cli {
 
 fn main() {
     if let Err(e) = run(Cli::parse()) {
-        eprintln!("flatmount: {e}");
+        eprintln!("peeptree: {e}");
         std::process::exit(1);
     }
 }
@@ -118,7 +118,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         CaseMode::Insensitive => true,
     };
     if cli.allow_atime {
-        eprintln!("flatmount: WARNING: --allow-atime, access times in the source may change");
+        eprintln!("peeptree: WARNING: --allow-atime, access times in the source may change");
     }
 
     // Fail before the (possibly long) scan, not after it.
@@ -175,21 +175,21 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         .collect();
 
     for e in &res.errors {
-        eprintln!("flatmount: {e}");
+        eprintln!("peeptree: {e}");
     }
     let s = &res.stats;
     if ext_filter.is_some() {
-        eprintln!("flatmount: filter left out {} files", s.filtered);
+        eprintln!("peeptree: filter left out {} files", s.filtered);
         if cli.match_mode != filter::MatchMode::Name {
             eprintln!(
-                "flatmount: {} files selected by content although their extension does not match \
+                "peeptree: {} files selected by content although their extension does not match \
                  (see content_type in the manifest)",
                 s.content_only
             );
         }
     }
     eprintln!(
-        "flatmount: {} files in {} dirs scanned in {:.2?}; {} differ from the original basename; \
+        "peeptree: {} files in {} dirs scanned in {:.2?}; {} differ from the original basename; \
          skipped {} symlinks, {} special files, {} other filesystems; {} errors",
         entries.len(),
         s.dirs,
@@ -203,7 +203,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 
     if let (Some(path), Some(f)) = (&cli.manifest, manifest_file) {
         manifest::write(BufWriter::new(f), &entries)?;
-        eprintln!("flatmount: manifest written to {}", path.display());
+        eprintln!("peeptree: manifest written to {}", path.display());
     }
 
     let Some(mountpoint) = cli.mountpoint.clone() else {
@@ -261,8 +261,8 @@ fn mount_config(cli: &Cli, source: &Path) -> Config {
             MountOption::NoSuid,
             MountOption::NoDev,
             MountOption::NoAtime,
-            MountOption::FSName(option_safe(&format!("flatmount:{}", source.display()))),
-            MountOption::Subtype("flatmount".into()),
+            MountOption::FSName(option_safe(&format!("peeptree:{}", source.display()))),
+            MountOption::Subtype("peeptree".into()),
         ]);
     }
     #[cfg(target_os = "macos")]
@@ -315,23 +315,23 @@ fn mount(
     let session = match fuser::spawn_mount(fs, mountpoint, config) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("flatmount: mount options: {described}");
+            eprintln!("peeptree: mount options: {described}");
             #[cfg(target_os = "macos")]
             eprintln!(
-                "flatmount: hint: needs macFUSE 5.5+ with its file system extension enabled in \
+                "peeptree: hint: needs macFUSE 5.5+ with its file system extension enabled in \
                  System Settings > General > Login Items & Extensions"
             );
             return Err(format!("mounting {} failed: {e}", mountpoint.display()).into());
         }
     };
     eprintln!(
-        "flatmount: mounted on {} ({described}), press Ctrl-C to unmount",
+        "peeptree: mounted on {} ({described}), press Ctrl-C to unmount",
         mountpoint.display()
     );
     signals::set_mounted();
     let _ = signals.recv();
     // Dropping the session unmounts and waits for it to end.
     drop(session);
-    eprintln!("flatmount: unmounted");
+    eprintln!("peeptree: unmounted");
     Ok(())
 }

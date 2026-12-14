@@ -124,7 +124,7 @@ fn open_verified(f: &Found) -> io::Result<File> {
         && (now.ctime(), now.ctime_nsec()) == (then.ctime(), then.ctime_nsec());
     if !same {
         eprintln!(
-            "flatmount: {} changed since the scan, refusing to serve it",
+            "peeptree: {} changed since the scan, refusing to serve it",
             f.path.display()
         );
         return Err(io::Error::from_raw_os_error(libc::ESTALE));

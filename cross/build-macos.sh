@@ -1,5 +1,5 @@
 #!/bin/sh
-# Cross-build flatmount for macOS from Linux. Needs: rustup target
+# Cross-build peeptree for macOS from Linux. Needs: rustup target
 # aarch64-apple-darwin (and/or x86_64-apple-darwin), zig, cargo-zigbuild.
 # fuser loads macFUSE's MFMount framework at run time, so nothing from
 # macFUSE is needed to build.
@@ -10,4 +10,4 @@ target=${1:-aarch64-apple-darwin}
 export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-27.0}
 cd "$here/.."
 cargo zigbuild --release --target "$target"
-echo "built target/$target/release/flatmount"
+echo "built target/$target/release/peeptree"

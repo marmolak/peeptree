@@ -30,7 +30,7 @@ pub fn install() -> io::Result<Receiver<()>> {
         }
         if !MOUNTED.load(SeqCst) {
             // Still scanning: nothing to clean up, just stop.
-            eprintln!("flatmount: interrupted");
+            eprintln!("peeptree: interrupted");
             std::process::exit(130);
         }
         let _ = tx.send(());
