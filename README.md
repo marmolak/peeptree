@@ -1,54 +1,54 @@
 # Peeptree
 
-Read-only plochý pohled na celý adresářový strom přes FUSE. Je určený pro forenzní procházení.
+A read-only, flat view of a whole directory tree over FUSE, made for forensic browsing.
 
 ```
-peeptree [VOLBY] <SOURCE> [MOUNTPOINT]
+peeptree [OPTIONS] <SOURCE> [MOUNTPOINT]
 ```
 
-- Paralelně (rayon) projde `SOURCE` a všechny jeho podadresáře. Každý běžný soubor ukáže přímo v `MOUNTPOINT`.
-- Pojmenování určuje `-n` / `--names`. Je deterministické, takže stejný strom dá vždy stejná jména:
+- Walks `SOURCE` and all its subdirectories in parallel (rayon) and shows every regular file directly in `MOUNTPOINT`.
+- Naming is chosen with `-n` / `--names`. It is deterministic: the same tree always gives the same names.
 
-  | Režim | Unikátní jméno | Opakující se jméno |
+  | Mode | Unique name | Repeated name |
   |---|---|---|
-  | `parent` (výchozí) | beze změny | `IMG_0001.JPG__large.jpg` (nadřazený adresář + jméno) |
-  | `hash` | beze změny | `large~1a2b3c4d.jpg` (hash původní cesty) |
-  | `path` | celá cesta: `photos__1__IMG_0001.JPG__large.jpg` | totéž |
+  | `parent` (default) | unchanged | `IMG_0001.JPG__large.jpg` (parent directory + name) |
+  | `hash` | unchanged | `large~1a2b3c4d.jpg` (hash of the original path) |
+  | `path` | full path: `photos__1__IMG_0001.JPG__large.jpg` | the same |
 
-  Pokud jméno není jednoznačné ani tak (např. `a/1/large.jpg` a `b/1/large.jpg`), přidá se hash: `1__large~1a2b3c4d.jpg`. Vygenerované jméno nikdy nepřebije skutečný soubor stejného jména. Příliš dlouhé cesty se zkracují zleva, takže jméno souboru zůstane celé.
-- `--manifest FILE` zapíše TSV s mapováním `jméno → původní cesta, size, mode, uid, gid, mtime, ctime, dev, ino, nlink, content_type`. Soubor nesmí existovat a nesmí ležet uvnitř zdroje. Bez `MOUNTPOINT` se manifest vypíše na stdout (dry run).
-- Symlinky, FIFO, sockety a zařízení se přeskakují (počty jsou v souhrnu). Symlinky se nikdy nenásledují.
-- Odpojení: Ctrl-C v terminálu, kde peeptree běží.
+  If a name is still ambiguous (e.g. `a/1/large.jpg` and `b/1/large.jpg`), a hash is added: `1__large~1a2b3c4d.jpg`. A generated name never takes the place of a real file with the same name. Paths that are too long are cut from the left, so the file name stays whole.
+- `--manifest FILE` writes a TSV mapping `name → original path, size, mode, uid, gid, mtime, ctime, dev, ino, nlink, content_type`. The file must not exist and must not lie inside the source. Without `MOUNTPOINT` the manifest is printed to stdout (dry run).
+- Symlinks, FIFOs, sockets and devices are skipped (they are counted in the summary). Symlinks are never followed.
+- To unmount, press Ctrl-C in the terminal where peeptree runs.
 
-## Filtrování
+## Filtering
 
 ```sh
-peeptree -t images,videos /src /mnt/flat            # předpřipravené skupiny, podle přípony
-peeptree -t images -e e01,tar.gz /src /mnt/flat     # skupiny + vlastní přípony
-peeptree -t images,videos -m any /src /mnt/flat     # podle přípony NEBO obsahu
-peeptree --list-types                               # vypíše skupiny a jejich přípony
+peeptree -t images,videos /src /mnt/flat            # ready-made groups, by extension
+peeptree -t images -e e01,tar.gz /src /mnt/flat     # groups + custom extensions
+peeptree -t images,videos -m any /src /mnt/flat     # by extension OR by content
+peeptree --list-types                               # print the groups and their extensions
 ```
 
-- **Skupiny:** `images`, `videos`, `audio`, `documents`, `archives`. Volby `-t` a `-e` se sčítají.
-- **Přípony:** porovnává se konec jména bez ohledu na velikost písmen (`IMG.JPG` odpovídá `jpg`). Fungují i víceúrovňové přípony jako `tar.gz`.
-- **`-m` / `--match`** určuje, jak se výběr posuzuje:
+- **Groups:** `images`, `videos`, `audio`, `documents`, `archives`. `-t` and `-e` add up.
+- **Extensions:** the end of the name is compared case-insensitively (`IMG.JPG` matches `jpg`). Multi-part extensions such as `tar.gz` work too.
+- **`-m` / `--match`** sets how the selection is judged:
 
-  | Režim | Rozhoduje | Poznámka |
+  | Mode | Decided by | Note |
   |---|---|---|
-  | `name` (výchozí) | přípona | rychlé, obsah se nečte |
-  | `content` | signatura souboru (magic bytes, prvních 8 KiB, crate [`infer`](https://crates.io/crates/infer)) | najde přejmenované soubory, vyřadí falešné přípony |
-  | `any` | přípona **nebo** signatura | doporučeno pro forenzní práci |
+  | `name` (default) | extension | fast, no content is read |
+  | `content` | file signature (magic bytes, first 8 KiB, crate [`infer`](https://crates.io/crates/infer)) | finds renamed files, drops fake extensions |
+  | `any` | extension **or** signature | recommended for forensic work |
 
-  Při rozpoznávání podle obsahu se rozpoznaný MIME typ zapíše do sloupce `content_type` v manifestu. Souhrn uvede, kolik souborů prošlo jen díky obsahu, tedy kolik má jejich přípona neodpovídající obsahu. Formáty, které `infer` nezná (např. MPEG-TS `.mts`), se v režimu `content` nenajdou, v režimu `any` ano.
-- **Kolize jmen** se počítají jen mezi soubory, které filtrem prošly.
+  When matching by content, the recognised MIME type is written to the `content_type` column of the manifest. The summary says how many files were selected only by their content, i.e. how many have an extension that does not match their content. Formats `infer` does not know (e.g. MPEG-TS `.mts`) are not found in `content` mode, but they are in `any` mode.
+- **Name collisions** are counted only among the files that passed the filter.
 
-## Ochrana důkazů
+## Evidence protection
 
-- **atime:** před čtením každého adresáře se kontrolují mount flagy. Pokud zdroj není `ro` ani `noatime`, nástroj odmítne pokračovat (lze přebít volbou `--allow-atime`). Na Linuxu se soubory navíc otevírají s `O_NOATIME`, pokud to jde. To platí i pro čtení signatur.
-- **Připojení:** na Linuxu `ro,noexec,nosuid,nodev,noatime`, na macOS `ro` (backend FSKit další volby odmítal). Další volby jdou přidat přes `-o`. Zápis vrací `EROFS`. Zobrazená práva obsahují jen bity pro čtení, takže z pohledu nejde nic spustit. Původní mode je v manifestu.
-- **Konzistence:** při otevření se ověří, že `dev/ino/size/mtime/ctime` odpovídají snapshotu ze skenu. Jinak vrátí `ESTALE`.
+- **atime:** the mount flags are checked before every directory is read. If the source is neither `ro` nor `noatime`, the tool refuses to continue (override with `--allow-atime`). On Linux, files are also opened with `O_NOATIME` where possible, including when reading signatures.
+- **Mount:** `ro,noexec,nosuid,nodev,noatime` on Linux, `ro` on macOS (the FSKit backend refused further options). More options can be added with `-o`. Writes return `EROFS`. The permissions shown contain only read bits, so nothing can be executed from the view. The original mode is in the manifest.
+- **Consistency:** on open, `dev/ino/size/mtime/ctime` are checked against the snapshot taken during the scan. On a mismatch the open fails with `ESTALE`.
 
-Příprava zdroje na Linuxu:
+Preparing the source on Linux:
 
 ```sh
 sudo mount --bind /evidence /mnt/ro
@@ -56,37 +56,37 @@ sudo mount -o remount,bind,ro,noatime /mnt/ro
 peeptree --manifest ~/case/manifest.tsv /mnt/ro ~/case/flat
 ```
 
-Na macOS obraz připojte jen pro čtení, například `hdiutil attach -readonly -nobrowse image.dmg`.
+On macOS, attach the image read-only, for example `hdiutil attach -readonly -nobrowse image.dmg`.
 
-## Požadavky a build
+## Requirements and build
 
-- **Linux:** Rust 1.85+. Za běhu je potřeba `fusermount3` (balíček `fuse3`).
-- **macOS:** macOS 27 a macFUSE 5.5+ s povoleným rozšířením souborového systému (Nastavení systému → Obecné → Přihlašovací položky a rozšíření). Používá se backend FSKit, kext není potřeba. macFUSE se načítá až za běhu, při buildu potřeba není.
+- **Linux:** Rust 1.85+. `fusermount3` (package `fuse3`) is needed at run time.
+- **macOS:** macOS 27 and macFUSE 5.5+ with its file system extension enabled (System Settings → General → Login Items & Extensions). The FSKit backend is used, no kext is needed. macFUSE is loaded at run time and is not needed to build.
 
 ```sh
 cargo test
 cargo build --release
 ```
 
-### Křížový build pro macOS z Linuxu
+### Cross-building for macOS on Linux
 
-Je potřeba `rustup target add aarch64-apple-darwin`, [Zig](https://ziglang.org) a `cargo install cargo-zigbuild`.
+Needs `rustup target add aarch64-apple-darwin`, [Zig](https://ziglang.org) and `cargo install cargo-zigbuild`.
 
 ```sh
 cross/build-macos.sh                       # aarch64-apple-darwin
 cross/build-macos.sh x86_64-apple-darwin   # Intel Mac
 ```
 
-Z macFUSE se při buildu nic nelinkuje. `fuser` 0.20 si jeho framework MFMount načte až za běhu.
+Nothing from macFUSE is linked at build time. `fuser` 0.20 loads its MFMount framework at run time.
 
 ### Release
 
 ```sh
-cross/release.sh     # dist/: tarbally pro Linux x86_64 a macOS arm64 + SHA256SUMS
+cross/release.sh     # dist/: tarballs for Linux x86_64 and macOS arm64 + SHA256SUMS
 ```
 
-Verze se číslují jako u systemd: každý release má o jedničku vyšší číslo (1, 2, 3, …). Cargo vyžaduje semver, proto je v `Cargo.toml` `N.0.0`. Tag i název tarballu používají jen `N` (`v3`, `peeptree-3-aarch64-apple-darwin.tar.gz`).
+Releases are numbered like systemd's: each release is one higher than the last (1, 2, 3, …). Cargo requires semver, so `Cargo.toml` holds `N.0.0`. The tag and the tarball name use just `N` (`v3`, `peeptree-3-aarch64-apple-darwin.tar.gz`).
 
-## Licence
+## License
 
-MIT, viz [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE).
