@@ -58,7 +58,7 @@ pub fn write(mut w: impl Write, entries: &[Entry]) -> io::Result<()> {
             m.dev(),
             m.ino(),
             m.nlink(),
-            e.found.content_type.unwrap_or(""),
+            e.found.content.map_or("", |t| t.mime_type()),
         )?;
     }
     w.flush()

@@ -17,8 +17,9 @@ pub struct Found {
     pub rel: PathBuf,
     /// lstat snapshot taken during the scan.
     pub meta: Metadata,
-    /// MIME type recognised from the content (only when matching by content).
-    pub content_type: Option<&'static str>,
+    /// Type recognised from the content (only when matching by content or
+    /// with --add-ext).
+    pub content: Option<infer::Type>,
 }
 
 #[derive(Default)]
@@ -44,6 +45,7 @@ struct Ctx<'a> {
     one_fs: bool,
     filter: Option<&'a ExtFilter>,
     mode: MatchMode,
+    add_ext: bool,
     guard: &'a AtimeGuard,
     files: Mutex<Vec<Found>>,
     errors: Mutex<Vec<String>>,
@@ -66,6 +68,7 @@ pub fn walk(
     one_fs: bool,
     filter: Option<&ExtFilter>,
     mode: MatchMode,
+    add_ext: bool,
     guard: &AtimeGuard,
 ) -> io::Result<WalkResult> {
     let root_meta = fs::symlink_metadata(root)?;
@@ -82,6 +85,7 @@ pub fn walk(
         one_fs,
         filter,
         mode,
+        add_ext,
         guard,
         files: Mutex::new(Vec::new()),
         errors: Mutex::new(Vec::new()),
@@ -162,13 +166,24 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
                     continue;
                 }
             }
-            let mut content_type = None;
+            let mut content = None;
+            let mut sniffed = false;
             if let Some(filter) = ctx.filter {
-                if ctx.mode != MatchMode::Name
-                    && !select_by_content(ctx, filter, &path, &mut content_type)
-                {
-                    ctx.filtered.fetch_add(1, Relaxed);
-                    continue;
+                if ctx.mode != MatchMode::Name {
+                    sniffed = true;
+                    if !select_by_content(ctx, filter, &path, &mut content) {
+                        ctx.filtered.fetch_add(1, Relaxed);
+                        continue;
+                    }
+                }
+            }
+            if ctx.add_ext && !sniffed {
+                match filter::sniff(&path) {
+                    Ok(t) => content = t,
+                    Err(e) => ctx.err(format!(
+                        "{}: cannot read for type detection: {e}",
+                        path.display()
+                    )),
                 }
             }
             let rel = path.strip_prefix(ctx.root).unwrap_or(&path).to_path_buf();
@@ -176,7 +191,7 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
                 path,
                 rel,
                 meta,
-                content_type,
+                content,
             });
         } else if ft.is_symlink() {
             ctx.symlinks.fetch_add(1, Relaxed);
@@ -195,12 +210,12 @@ fn select_by_content(
     ctx: &Ctx,
     filter: &ExtFilter,
     path: &Path,
-    content_type: &mut Option<&'static str>,
+    content: &mut Option<infer::Type>,
 ) -> bool {
     let name_ok = filter.matches(path.file_name().unwrap_or_default().as_bytes());
     match filter::sniff(path) {
         Ok(t) => {
-            *content_type = t.map(|t| t.mime_type());
+            *content = t;
             let content_ok = t.is_some_and(|t| filter.matches_type(&t));
             if content_ok && !name_ok {
                 ctx.content_only.fetch_add(1, Relaxed);

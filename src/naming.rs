@@ -68,6 +68,14 @@ fn truncate(s: &[u8], max: usize) -> &[u8] {
     }
 }
 
+/// `base.ext`, shortening `base` if needed so the name fits NAME_MAX.
+pub fn with_ext(base: &[u8], ext: &str) -> Vec<u8> {
+    let mut out = truncate(base, NAME_MAX - 1 - ext.len()).to_vec();
+    out.push(b'.');
+    out.extend_from_slice(ext.as_bytes());
+    out
+}
+
 /// Cut from the left to at most `max` bytes without splitting a UTF-8 character.
 fn truncate_left(s: &[u8], max: usize) -> &[u8] {
     if s.len() <= max {
@@ -129,29 +137,44 @@ fn tagged(base: &[u8], tag: &str) -> Vec<u8> {
 }
 
 /// `files` are (relative path, basename) pairs, already sorted by relative
-/// path. Returns one name per input, unique under `fold`.
+/// path. `generated[i]` marks a basename that is not the file's real one
+/// (--add-ext); it may be shorter than `files`. Returns one name per input,
+/// unique under `fold`.
 ///
 /// Candidates are tried level by level (e.g. basename, then parent__basename);
 /// a file takes the first candidate that no other file shares and that is not
 /// taken yet. Names fixed at an earlier level are reserved first, so a later,
-/// generated name can never steal a real file's name.
-pub fn assign(files: &[(&[u8], &[u8])], fold_case: bool, mode: NameMode) -> Vec<Vec<u8>> {
+/// generated name can never steal a real file's name. Real basenames go
+/// before generated ones for the same reason.
+pub fn assign(
+    files: &[(&[u8], &[u8])],
+    generated: &[bool],
+    fold_case: bool,
+    mode: NameMode,
+) -> Vec<Vec<u8>> {
     let levels: &[Candidate] = match mode {
         NameMode::Hash => &[by_basename],
         NameMode::Parent => &[by_basename, by_parent],
         NameMode::Path => &[by_path],
     };
+    let is_generated = |i: usize| generated.get(i).copied().unwrap_or(false);
+    // (candidate, only for files with their real basename)
+    let mut passes: Vec<(Candidate, bool)> = Vec::new();
+    if mode != NameMode::Path && generated.iter().any(|&g| g) {
+        passes.push((by_basename, true));
+    }
+    passes.extend(levels.iter().map(|&level| (level, false)));
     let n = files.len();
     let mut out: Vec<Option<Vec<u8>>> = vec![None; n];
     let mut used: HashSet<Vec<u8>> = HashSet::with_capacity(n);
     // The most specific candidate seen, which gets the hash tag at the end.
     let mut best: Vec<Vec<u8>> = files.iter().map(|(_, base)| base.to_vec()).collect();
 
-    for level in levels {
+    for (level, real_only) in passes {
         let cands: Vec<Option<Vec<u8>>> = (0..n)
             .map(|i| match out[i] {
-                None => level(files[i].0, files[i].1),
-                Some(_) => None,
+                None if !(real_only && is_generated(i)) => level(files[i].0, files[i].1),
+                _ => None,
             })
             .collect();
         let mut count: HashMap<Vec<u8>, u32> = HashMap::new();
@@ -204,7 +227,7 @@ mod tests {
             .iter()
             .map(|r| (r.as_bytes(), r.rsplit('/').next().unwrap().as_bytes()))
             .collect();
-        assign(&pairs, fold_case, mode)
+        assign(&pairs, &[], fold_case, mode)
             .into_iter()
             .map(|n| String::from_utf8(n).unwrap())
             .collect()
@@ -212,6 +235,35 @@ mod tests {
 
     fn tag8(rel: &str) -> String {
         format!("{:08x}", fnv1a64(rel.as_bytes()) >> 32)
+    }
+
+    #[test]
+    fn generated_names_yield_to_real_ones() {
+        // a/x.screen and b/x.screen are PNGs shown as x.screen.png; c holds a
+        // real x.screen.png, which keeps its name.
+        let files: Vec<(&[u8], &[u8])> = vec![
+            (b"a/x.screen", b"x.screen.png"),
+            (b"b/x.screen", b"x.screen.png"),
+            (b"c/x.screen.png", b"x.screen.png"),
+        ];
+        let names = assign(&files, &[true, true, false], false, NameMode::Parent);
+        assert_eq!(
+            names,
+            [&b"a__x.screen.png"[..], b"b__x.screen.png", b"x.screen.png"]
+        );
+        // a single generated name still gets the plain basename
+        let names = assign(&files[..1], &[true], false, NameMode::Parent);
+        assert_eq!(names, [b"x.screen.png"]);
+    }
+
+    #[test]
+    fn with_ext_fits_name_max() {
+        assert_eq!(with_ext(b"a.screen", "png"), b"a.screen.png");
+        let long = "\u{17e}".repeat(127); // 254 bytes
+        let n = with_ext(long.as_bytes(), "png");
+        assert!(n.len() <= NAME_MAX);
+        assert!(std::str::from_utf8(&n).is_ok());
+        assert!(n.ends_with(b".png"));
     }
 
     #[test]

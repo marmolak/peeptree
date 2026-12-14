@@ -49,6 +49,32 @@ peeptree --list-types                               # print the groups and their
   When matching by content, the recognised MIME type is written to the `content_type` column of the manifest. The summary says how many files were selected only by their content, i.e. how many have an extension that does not match their content. Formats `infer` does not know (e.g. MPEG-TS `.mts`) are not found in `content` mode, but they are in `any` mode.
 - **Name collisions** are counted only among the files that passed the filter.
 
+## Extensions from content
+
+`--add-ext` appends the extension of the recognised content type when a file's
+name does not fit it. The original name stays visible, so a renamed or
+disguised file is easy to spot, and Finder or an image viewer opens it with the
+right application.
+
+```sh
+peeptree --add-ext /src /mnt/flat
+peeptree -t images -m any --add-ext /src /mnt/flat
+```
+
+| Original | Content | Shown as |
+|---|---|---|
+| `5624435017017415970.screen` | PNG | `5624435017017415970.screen.png` |
+| `IMG_0001.jpg` | PNG | `IMG_0001.jpg.png` |
+| `noext` | JPEG | `noext.jpg` |
+| `IMG_0002.JPG` | JPEG | unchanged |
+| `DSC_0003.NEF` | TIFF | unchanged (TIFF-based RAW) |
+
+- Other names of the same format fit too: `jpg`/`jpeg`/`jfif`, `tif`/`tiff` and TIFF-based camera RAW, `mp4`/`mov`/`m4a`/`3gp`, `mkv`/`webm`, zip-based formats such as `docx` or `apk` for zip, `db` for SQLite, `so.1` for ELF, and others.
+- Text types (HTML, XML, shell scripts) and generic OLE files (Outlook `.msg`, `Thumbs.db`) never get an extension: their detection is too vague.
+- A real file keeps its name even when an appended extension would produce the same name; the generated one gets the parent directory or a hash.
+- The summary says how many files got an extension; `content_type` in the manifest shows why.
+- Every file's first 8 KiB is read, so on a source that is neither `ro` nor `noatime` access times change (see `--allow-atime` below). Without `-t`/`-e` all files are read.
+
 ## Evidence protection
 
 - **atime:** the mount flags are checked before every directory is read. If the source is neither `ro` nor `noatime`, the tool refuses to continue (override with `--allow-atime`). On Linux, files are also opened with `O_NOATIME` where possible, including when reading signatures.

@@ -1,3 +1,4 @@
+mod ext;
 mod filter;
 mod flatfs;
 mod guard;
@@ -54,6 +55,11 @@ struct Cli {
     /// 8 KiB of every file), or by either
     #[arg(short = 'm', long = "match", value_enum, default_value_t = filter::MatchMode::Name)]
     match_mode: filter::MatchMode,
+    /// Append the extension of the recognised content type to names that do
+    /// not fit it (a.screen holding a PNG is shown as a.screen.png). Reads the
+    /// first 8 KiB of every file
+    #[arg(long)]
+    add_ext: bool,
     /// Print the extensions of each -t group and exit
     #[arg(long)]
     list_types: bool,
@@ -144,6 +150,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         cli.one_file_system,
         ext_filter.as_ref(),
         cli.match_mode,
+        cli.add_ext,
         &guard,
     )?;
     res.files.par_sort_unstable_by(|a, b| {
@@ -153,16 +160,34 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             .cmp(b.rel.as_os_str().as_bytes())
     });
 
-    let pairs: Vec<(&[u8], &[u8])> = res
+    // Basenames as shown, before collisions are resolved.
+    let mut generated = Vec::with_capacity(res.files.len());
+    let bases: Vec<Vec<u8>> = res
         .files
         .iter()
         .map(|f| {
             let base = f.path.file_name().unwrap_or_default().as_bytes();
-            (f.rel.as_os_str().as_bytes(), base)
+            let added = match (&f.content, cli.add_ext) {
+                (Some(t), true) => ext::content_ext(base, t),
+                _ => None,
+            };
+            generated.push(added.is_some());
+            match added {
+                Some(e) => naming::with_ext(base, e),
+                None => base.to_vec(),
+            }
         })
         .collect();
-    let names = naming::assign(&pairs, fold_case, cli.names);
+    let pairs: Vec<(&[u8], &[u8])> = res
+        .files
+        .iter()
+        .zip(&bases)
+        .map(|(f, base)| (f.rel.as_os_str().as_bytes(), base.as_slice()))
+        .collect();
+    let names = naming::assign(&pairs, &generated, fold_case, cli.names);
+    let ext_added = generated.iter().filter(|&&g| g).count();
     drop(pairs);
+    drop(bases);
     let renamed = names
         .iter()
         .zip(&res.files)
@@ -190,6 +215,12 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 s.content_only
             );
         }
+    }
+    if cli.add_ext {
+        eprintln!(
+            "peeptree: {ext_added} files got an extension matching their content \
+             (see content_type in the manifest)"
+        );
     }
     eprintln!(
         "peeptree: {} files in {} dirs scanned in {:.2?}; {} differ from the original basename; \
