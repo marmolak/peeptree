@@ -108,6 +108,13 @@ ax53.bin.unpacked/
   0x00001292.ubi                  UBI image, 2 volumes
   0x00001292.ubi.unpacked/
     vol0.kernel                   FIT image with the kernel
+    vol0.kernel.unpacked/
+      0x00000000.dtb.unpacked/
+        kernel@1.lzma             Linux 4.4.60, ARM, load 0x41208000
+        kernel@1.lzma.out         the kernel, decompressed
+        kernel@1.lzma.out.unpacked/   its initramfs (gzip, cpio), ...
+        fdt@mp03.3-c3.dtb         one device tree per board variant
+        ...
     vol1.ubi_rootfs               the root file system volume
     vol1.ubi_rootfs.unpacked/
       0x00000000.squashfs
@@ -147,7 +154,7 @@ ax53.bin.unpacked/
   `NAME.out`, with the extension of their content when it is recognised
   (`0x00001000.gzip.gz.out.tar`): gzip, zlib, xz, LZMA, bzip2, and the payload
   of U-Boot images (uncompressed, gzip, bzip2 or LZMA). The decompressed data
-  is scanned again, up to 4 levels deep, and what is found in it goes to a
+  is scanned again, up to 8 levels deep, and what is found in it goes to a
   `NAME.out.unpacked` directory.
 - A stream that stops with an error or reaches a limit is kept as far as it
   got; its description in the manifest says so. One that cannot be
@@ -175,6 +182,13 @@ ax53.bin.unpacked/
   read as 0xFF) and the result is scanned like decompressed data, so a
   SquashFS root file system in a volume is opened too. UBIFS, a file system
   on top of UBI, is not read; nor is JFFS2.
+- U-Boot FIT images (a device tree holding the kernel, device trees and
+  ramdisks, common in ARM firmware) show each of their images as a part
+  named after its node, `kernel@1.lzma` or `fdt@board.dtb`, with its type,
+  architecture, compression and load address in the description. Compressed
+  images are decompressed (gzip, LZMA, bzip2), uncompressed ones scanned,
+  like any other part; image data inside the tree and after it
+  (`data-offset`, `data-position`) are both found.
 - For all of these:
   - Files have the owner, permissions and modification time the image
     records (in the view without write and execute bits; the full mode is in

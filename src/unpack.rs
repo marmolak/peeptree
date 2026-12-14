@@ -9,7 +9,7 @@ use crate::decode;
 use crate::tree::FsMeta;
 use crate::tree::{Kind, Tree, ROOT};
 use crate::walk::Found;
-use crate::{cpio, image, squashfs, tarball, ubi};
+use crate::{cpio, fit, image, squashfs, tarball, ubi};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -24,6 +24,9 @@ pub struct Part {
     /// "padding" for bytes binwalk did not identify.
     pub name: String,
     pub description: String,
+    /// A name of its own, e.g. the node name of an image inside a FIT;
+    /// otherwise the part is named by its offset.
+    pub label: Option<String>,
 }
 
 /// Usual file extensions for binwalk's signature names, so that other tools
@@ -53,6 +56,7 @@ const EXTENSIONS: &[(&str, &str)] = &[
     ("srecord", "srec"),
     ("tarball", "tar"),
     ("zstd", "zst"),
+    ("fit_data", "bin"),
     ("unknown", "bin"),
     ("padding", "bin"),
 ];
@@ -76,6 +80,7 @@ fn gap(offset: u64, bytes: &[u8]) -> Part {
         len: n as u64,
         name: name.into(),
         description,
+        label: None,
     }
 }
 
@@ -110,6 +115,8 @@ pub struct Stats {
     pub images_failed: u64,
     /// Volumes of UBI images.
     pub ubi_volumes: u64,
+    /// Images inside FIT images.
+    pub fit_images: u64,
     /// Files left out because they are larger than the limit.
     pub too_large: u64,
 }
@@ -156,16 +163,25 @@ pub fn parts(binwalk: &binwalk::Binwalk, data: &[u8]) -> Vec<Part> {
                 len,
                 name: r.name,
                 description,
+                label: None,
             }
         })
         .collect();
     parts.sort_by_key(|p| p.offset);
+    // A FIT's images may lie after its device tree, which is all binwalk
+    // measures: the part covers them too.
+    for p in parts.iter_mut().filter(|p| p.name == "dtb") {
+        if let Some(end) = fit::extent(&data[p.offset as usize..]) {
+            p.len = p.len.max(end.min(total - p.offset));
+        }
+    }
     let whole = parts.len() == 1 && parts[0].offset == 0 && parts[0].len == total;
     let opens = |name: &str| {
         decode::Method::for_signature(name).is_some()
             || matches!(name, "squashfs" | "cpio" | "tarball" | "ubi")
     };
-    if parts.is_empty() || (whole && !opens(&parts[0].name)) {
+    let is_fit = |p: &Part| p.name == "dtb" && fit::images(&data[p.offset as usize..]).is_ok();
+    if parts.is_empty() || (whole && !opens(&parts[0].name) && !is_fit(&parts[0])) {
         return Vec::new();
     }
     // Parts may overlap or nest; a gap is what no part covers.
@@ -200,18 +216,73 @@ pub fn part_name(p: &Part) -> String {
             }
         })
         .collect();
-    match EXTENSIONS.iter().find(|(sig, _)| *sig == p.name) {
-        Some((_, ext)) => format!("0x{:08X}.{kind}.{ext}", p.offset),
-        None => format!("0x{:08X}.{kind}", p.offset),
+    let ext = EXTENSIONS
+        .iter()
+        .find(|(sig, _)| *sig == p.name)
+        .map_or(kind.as_str(), |(_, ext)| ext);
+    match &p.label {
+        // kernel@1.lzma, fdt@board.dtb
+        Some(label) => format!("{}.{ext}", safe_name(label)),
+        None if ext == kind => format!("0x{:08X}.{kind}", p.offset),
+        None => format!("0x{:08X}.{kind}.{ext}", p.offset),
     }
+}
+
+fn p_is_fit(kind: &Kind) -> bool {
+    matches!(kind, Kind::Slice { description, .. } if description.contains("Device tree blob"))
+}
+
+/// A name from inside the data made safe for a file name.
+fn safe_name(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .map(|c| match c {
+            '/' | '\0' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    match out.as_str() {
+        "" | "." | ".." => format!("_{out}"),
+        _ => out,
+    }
+}
+
+/// The images of a FIT as parts of it, named by node: the signature name
+/// says how to decompress them ("fit_data" when they are not compressed).
+fn fit_parts(images: Vec<fit::FitImage>) -> Vec<Part> {
+    images
+        .into_iter()
+        .map(|i| {
+            let name = match (i.compression.as_str(), i.kind.as_str()) {
+                ("lzma", _) => "lzma",
+                ("gzip", _) => "gzip",
+                ("bzip2", _) => "bzip2",
+                ("zstd", _) => "zstd",
+                ("lz4", _) => "lz4",
+                ("lzo", _) => "lzop",
+                (_, "flat_dt") => "dtb",
+                _ => "fit_data",
+            };
+            Part {
+                offset: i.offset,
+                len: i.len,
+                name: name.into(),
+                description: i.description,
+                label: Some(i.name),
+            }
+        })
+        .collect()
 }
 
 /// Name of the note an .unpacked directory gets when the file could not be
 /// scanned.
 pub const ERROR_NOTE: &str = "_unpack_error.txt";
 
-/// Decompressed data is scanned again; this many levels at most.
-const MAX_DEPTH: u32 = 4;
+/// Decompressed data, volumes and FIT images are scanned again; this many
+/// levels at most (firmware -> UBI volume -> FIT -> kernel -> initramfs
+/// takes 5).
+const MAX_DEPTH: u32 = 8;
 
 /// A part, and what decompressing it gave.
 pub struct PartTree {
@@ -222,6 +293,9 @@ pub struct PartTree {
     pub image: Option<Result<image::Image, String>>,
     /// The volumes of a UBI image, and what is found in them.
     pub ubi: Option<Result<UbiTree, String>>,
+    /// Parts of this part: the images of a FIT, or what binwalk finds in an
+    /// uncompressed one.
+    pub sub: Option<Vec<PartTree>>,
 }
 
 pub struct UbiTree {
@@ -282,52 +356,73 @@ impl Budget {
 fn analyze(bw: &binwalk::Binwalk, data: &[u8], depth: u32, budget: &Budget) -> Vec<PartTree> {
     parts(bw, data)
         .into_iter()
-        .map(|part| {
-            let method = decode::Method::for_signature(&part.name).filter(|_| depth < MAX_DEPTH);
-            let decoded = method.map(|m| {
-                let input = &data[part.offset as usize..(part.offset + part.len) as usize];
-                let allowed = budget.allowance();
-                if allowed == 0 {
-                    return Err("not decompressed: the memory limit for --unpack \
-                                (--unpack-mem-mib) is used up"
-                        .to_string());
-                }
-                let decoded = decode::decode(m, input, allowed)?;
-                budget.spend(decoded.data.len() as u64);
-                let inner = analyze(bw, &decoded.data, depth + 1, budget);
-                Ok(DecodedTree { decoded, inner })
-            });
-            let input = &data[part.offset as usize..(part.offset + part.len) as usize];
-            let take = |n| budget.take(n);
-            let image = match part.name.as_str() {
-                "squashfs" => Some(squashfs::read(input, take)),
-                "cpio" => Some(cpio::read(input, take)),
-                "tarball" => Some(tarball::read(input, take)),
-                _ => None,
-            };
-            let ubi = (part.name == "ubi" && depth < MAX_DEPTH).then(|| {
-                ubi::read(input, take).map(|u| UbiTree {
-                    peb_size: u.peb_size,
-                    skipped: u.skipped,
-                    omitted: u.omitted,
-                    volumes: u
-                        .volumes
-                        .into_iter()
-                        .map(|v| {
-                            let inner = analyze(bw, &v.data, depth + 1, budget);
-                            (v, inner)
-                        })
-                        .collect(),
-                })
-            });
-            PartTree {
-                part,
-                decoded,
-                image,
-                ubi,
-            }
-        })
+        .map(|part| part_tree(bw, data, part, depth, budget))
         .collect()
+}
+
+/// What can be made of one part of `data`.
+fn part_tree(
+    bw: &binwalk::Binwalk,
+    data: &[u8],
+    part: Part,
+    depth: u32,
+    budget: &Budget,
+) -> PartTree {
+    let method = decode::Method::for_signature(&part.name).filter(|_| depth < MAX_DEPTH);
+    let decoded = method.map(|m| {
+        let input = &data[part.offset as usize..(part.offset + part.len) as usize];
+        let allowed = budget.allowance();
+        if allowed == 0 {
+            return Err("not decompressed: the memory limit for --unpack \
+                        (--unpack-mem-mib) is used up"
+                .to_string());
+        }
+        let decoded = decode::decode(m, input, allowed)?;
+        budget.spend(decoded.data.len() as u64);
+        let inner = analyze(bw, &decoded.data, depth + 1, budget);
+        Ok(DecodedTree { decoded, inner })
+    });
+    let input = &data[part.offset as usize..(part.offset + part.len) as usize];
+    let take = |n| budget.take(n);
+    let image = match part.name.as_str() {
+        "squashfs" => Some(squashfs::read(input, take)),
+        "cpio" => Some(cpio::read(input, take)),
+        "tarball" => Some(tarball::read(input, take)),
+        _ => None,
+    };
+    let ubi = (part.name == "ubi" && depth < MAX_DEPTH).then(|| {
+        ubi::read(input, take).map(|u| UbiTree {
+            peb_size: u.peb_size,
+            skipped: u.skipped,
+            omitted: u.omitted,
+            volumes: u
+                .volumes
+                .into_iter()
+                .map(|v| {
+                    let inner = analyze(bw, &v.data, depth + 1, budget);
+                    (v, inner)
+                })
+                .collect(),
+        })
+    });
+    // A FIT shows its images; an uncompressed one is scanned as is.
+    let sub = match part.name.as_str() {
+        "dtb" if depth < MAX_DEPTH => fit::images(input).ok().map(|imgs| {
+            fit_parts(imgs)
+                .into_iter()
+                .map(|p| part_tree(bw, input, p, depth + 1, budget))
+                .collect()
+        }),
+        "fit_data" if depth < MAX_DEPTH => Some(analyze(bw, input, depth + 1, budget)),
+        _ => None,
+    };
+    PartTree {
+        part,
+        decoded,
+        image,
+        ubi,
+        sub,
+    }
 }
 
 fn add_dir(tree: &mut Tree, parent: usize, of: usize) -> usize {
@@ -578,6 +673,13 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                 description: p.description,
             },
         );
+        if let Some(sub) = pt.sub.filter(|s| !s.is_empty()) {
+            if p_is_fit(&tree.nodes[slice].kind) {
+                stats.fit_images += sub.len() as u64;
+            }
+            let d = add_dir(tree, dir, slice);
+            attach(tree, d, slice, sub, stats);
+        }
         match pt.ubi {
             None => {}
             Some(Err(e)) => {
@@ -757,6 +859,7 @@ mod tests {
             len: 1,
             name: name.into(),
             description: String::new(),
+            label: None,
         };
         assert_eq!(part_name(&p(0x23AD30, "squashfs")), "0x0023AD30.squashfs");
         assert_eq!(part_name(&p(0x1000, "gzip")), "0x00001000.gzip.gz");
