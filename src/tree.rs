@@ -30,9 +30,37 @@ pub enum Kind {
         /// binwalk's description of what was found.
         description: String,
     },
+    /// The decompressed data of node `container` (a slice), held in memory.
+    Blob {
+        container: usize,
+        data: Vec<u8>,
+        /// How it was decompressed, and whether completely.
+        description: String,
+    },
     /// A short text made by peeptree about node `container`, such as why it
     /// could not be unpacked.
     Note { container: usize, text: String },
+}
+
+/// Where a node's bytes are.
+pub enum Data<'a> {
+    /// `len` bytes at `offset` of a file in the source.
+    File {
+        found: &'a Found,
+        offset: u64,
+        len: u64,
+    },
+    /// Bytes held in memory: decompressed data and notes.
+    Mem(&'a [u8]),
+}
+
+impl Data<'_> {
+    pub fn len(&self) -> u64 {
+        match self {
+            Data::File { len, .. } => *len,
+            Data::Mem(b) => b.len() as u64,
+        }
+    }
 }
 
 pub struct Node {
@@ -121,26 +149,45 @@ impl Tree {
     pub fn source(&self, idx: usize) -> Option<&Found> {
         match &self.nodes.get(idx)?.kind {
             Kind::File(f) => Some(f),
-            Kind::Slice { container, .. } | Kind::Note { container, .. } => self.source(*container),
+            Kind::Slice { container, .. }
+            | Kind::Blob { container, .. }
+            | Kind::Note { container, .. } => self.source(*container),
             Kind::Dir { .. } => None,
         }
     }
 
-    /// Byte range of the source file a node covers: (offset, length).
-    pub fn range(&self, idx: usize) -> Option<(u64, u64)> {
-        match &self.nodes.get(idx)?.kind {
-            Kind::File(f) => Some((0, f.meta.len())),
+    /// Where the bytes of a file node are; None for directories.
+    pub fn data(&self, idx: usize) -> Option<Data<'_>> {
+        Some(match &self.nodes.get(idx)?.kind {
+            Kind::File(f) => Data::File {
+                found: f,
+                offset: 0,
+                len: f.meta.len(),
+            },
             Kind::Slice {
                 container,
                 offset,
                 len,
                 ..
-            } => {
-                let (base, _) = self.range(*container)?;
-                Some((base + offset, *len))
-            }
-            Kind::Note { .. } | Kind::Dir { .. } => None,
-        }
+            } => match self.data(*container)? {
+                Data::File {
+                    found,
+                    offset: base,
+                    ..
+                } => Data::File {
+                    found,
+                    offset: base + offset,
+                    len: *len,
+                },
+                Data::Mem(bytes) => {
+                    let start = usize::try_from(*offset).ok()?;
+                    Data::Mem(bytes.get(start..start.checked_add(*len as usize)?)?)
+                }
+            },
+            Kind::Blob { data, .. } => Data::Mem(data),
+            Kind::Note { text, .. } => Data::Mem(text.as_bytes()),
+            Kind::Dir { .. } => return None,
+        })
     }
 }
 

@@ -1,3 +1,4 @@
+mod decode;
 mod ext;
 mod filter;
 mod flatfs;
@@ -67,9 +68,13 @@ struct Cli {
     /// virtual NAME.unpacked directory. Reads every file in full
     #[arg(long)]
     unpack: bool,
-    /// Files larger than this are not scanned by --unpack (MiB)
+    /// Files larger than this are not scanned by --unpack, and no stream is
+    /// decompressed beyond it (MiB)
     #[arg(long, value_name = "MIB", default_value_t = 256)]
     unpack_max_mib: u64,
+    /// Memory all data decompressed by --unpack may take together (MiB)
+    #[arg(long, value_name = "MIB", default_value_t = 1024)]
+    unpack_mem_mib: u64,
     /// Print the extensions of each -t group and exit
     #[arg(long)]
     list_types: bool,
@@ -244,7 +249,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 
     if cli.unpack {
         let t1 = Instant::now();
-        let (u, errors) = unpack::unpack(&mut tree, cli.unpack_max_mib.saturating_mul(1 << 20));
+        let (u, errors) = unpack::unpack(
+            &mut tree,
+            cli.unpack_max_mib.saturating_mul(1 << 20),
+            cli.unpack_mem_mib.saturating_mul(1 << 20),
+        );
         for e in &errors {
             eprintln!("peeptree: {e}");
         }
@@ -260,6 +269,16 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
             cli.unpack_max_mib,
             errors.len()
         );
+        if u.decoded + u.decode_failed > 0 {
+            eprintln!(
+                "peeptree: unpack: decompressed {} streams to {} MiB in memory ({} incomplete), \
+                 {} could not be decompressed",
+                u.decoded,
+                u.decoded_bytes >> 20,
+                u.decoded_incomplete,
+                u.decode_failed
+            );
+        }
     }
 
     if let (Some(path), Some(f)) = (&cli.manifest, manifest_file) {

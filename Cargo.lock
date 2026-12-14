@@ -585,11 +585,14 @@ name = "peeptree"
 version = "5.0.0"
 dependencies = [
  "binwalk",
+ "bzip2",
  "clap",
+ "flate2",
  "fuser",
  "infer",
  "libc",
  "rayon",
+ "xz2",
 ]
 
 [[package]]

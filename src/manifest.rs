@@ -36,8 +36,9 @@ pub fn escape(bytes: &[u8]) -> String {
 }
 
 /// One row per file in the view, in tree order. Parts found by --unpack have
-/// the path of the file they come from, their offset in it, and binwalk's
-/// description.
+/// the path of the source file their data comes from, their offset in the
+/// data they were cut from (the file, or a decompressed stream), and
+/// binwalk's description; decompressed streams say how they were made.
 pub fn write(mut w: impl Write, tree: &Tree) -> io::Result<()> {
     writeln!(
         w,
@@ -47,16 +48,17 @@ pub fn write(mut w: impl Write, tree: &Tree) -> io::Result<()> {
         let (offset, detail, content_type) = match &node.kind {
             Kind::Dir { .. } => continue,
             Kind::File(f) => (String::new(), "", f.content.map_or("", |t| t.mime_type())),
-            Kind::Slice { description, .. } => {
-                let (off, _) = tree.range(idx).expect("slice range");
-                (off.to_string(), description.as_str(), "")
-            }
+            // offset in the data the part was cut from: the original file,
+            // or the decompressed stream its directory unpacks
+            Kind::Slice {
+                offset,
+                description,
+                ..
+            } => (offset.to_string(), description.as_str(), ""),
+            Kind::Blob { description, .. } => (String::new(), description.as_str(), ""),
             Kind::Note { text, .. } => (String::new(), text.trim_end(), "text/plain"),
         };
-        let len = match &node.kind {
-            Kind::Note { text, .. } => text.len() as u64,
-            _ => tree.range(idx).map_or(0, |(_, len)| len),
-        };
+        let len = tree.data(idx).map_or(0, |d| d.len());
         let Some(f) = tree.source(idx) else {
             continue;
         };

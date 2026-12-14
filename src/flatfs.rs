@@ -1,7 +1,7 @@
 //! The read-only FUSE filesystem over a [`Tree`]: the flat root with every
 //! file, and the virtual directories made by --unpack.
 
-use crate::tree::{Kind, Tree};
+use crate::tree::{Data, Kind, Tree};
 use crate::walk::Found;
 use fuser::{
     AccessFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
@@ -73,10 +73,32 @@ impl FlatFs {
                     out.push(("user.peeptree.content_type", t.mime_type().into()));
                 }
             }
-            Kind::Slice { description, .. } => {
-                let (offset, len) = self.tree.range(idx).expect("slice range");
+            Kind::Slice {
+                container,
+                offset,
+                len,
+                description,
+            } => {
+                // a part of a decompressed stream is not in the source file
+                if let Kind::Blob { .. } = self.tree.nodes[*container].kind {
+                    out.push(("user.peeptree.cut_from", self.tree.path(*container)));
+                }
                 out.push(("user.peeptree.offset", offset.to_string().into_bytes()));
                 out.push(("user.peeptree.length", len.to_string().into_bytes()));
+                out.push((
+                    "user.peeptree.description",
+                    description.clone().into_bytes(),
+                ));
+            }
+            Kind::Blob {
+                container,
+                description,
+                ..
+            } => {
+                out.push((
+                    "user.peeptree.decompressed_from",
+                    self.tree.path(*container),
+                ));
                 out.push((
                     "user.peeptree.description",
                     description.clone().into_bytes(),
@@ -96,13 +118,11 @@ impl FlatFs {
         let ino = ino_of(idx);
         match &self.tree.nodes[idx].kind {
             Kind::File(f) => file_attr(ino, &f.meta, f.meta.len()),
-            Kind::Slice { len, .. } => {
-                let meta = &self.tree.source(idx).expect("slice of a file").meta;
-                file_attr(ino, meta, *len)
-            }
-            Kind::Note { text, .. } => {
-                let meta = &self.tree.source(idx).expect("note on a file").meta;
-                file_attr(ino, meta, text.len() as u64)
+            Kind::Slice { .. } | Kind::Blob { .. } | Kind::Note { .. } => {
+                // times and owner of the source file the data comes from
+                let meta = &self.tree.source(idx).expect("data of a file").meta;
+                let len = self.tree.data(idx).map_or(0, |d| d.len());
+                file_attr(ino, meta, len)
             }
             Kind::Dir { of: None, .. } => self.dir_attr(ino, None),
             Kind::Dir { of: Some(of), .. } => {
@@ -138,6 +158,15 @@ impl FlatFs {
             flags: 0,
         }
     }
+}
+
+/// Up to `size` bytes at `offset` of data held in memory.
+fn mem_read(bytes: &[u8], offset: u64, size: u32) -> &[u8] {
+    let start = usize::try_from(offset)
+        .unwrap_or(usize::MAX)
+        .min(bytes.len());
+    let end = start.saturating_add(size as usize).min(bytes.len());
+    &bytes[start..end]
 }
 
 /// Size query (size 0), the value, or ERANGE when it does not fit.
@@ -295,12 +324,11 @@ impl Filesystem for FlatFs {
         if !matches!(flags.acc_mode(), OpenAccMode::O_RDONLY) {
             return reply.error(Errno::EROFS);
         }
-        // Notes are served from memory: no handle needed.
-        if let Kind::Note { .. } = self.tree.nodes[idx].kind {
-            return reply.opened(FileHandle(0), FopenFlags::empty());
-        }
-        let (Some(found), Some((base, len))) = (self.tree.source(idx), self.tree.range(idx)) else {
-            return reply.error(Errno::EISDIR);
+        let (found, base, len) = match self.tree.data(idx) {
+            None => return reply.error(Errno::EISDIR),
+            // In memory: read straight from the tree, no handle needed.
+            Some(Data::Mem(_)) => return reply.opened(FileHandle(0), FopenFlags::empty()),
+            Some(Data::File { found, offset, len }) => (found, offset, len),
         };
         match open_verified(found) {
             Ok(file) => {
@@ -325,12 +353,8 @@ impl Filesystem for FlatFs {
         reply: ReplyData,
     ) {
         if fh.0 == 0 {
-            return match self.idx(ino).map(|i| &self.tree.nodes[i].kind) {
-                Some(Kind::Note { text, .. }) => {
-                    let start = (offset as usize).min(text.len());
-                    let end = start.saturating_add(size as usize).min(text.len());
-                    reply.data(&text.as_bytes()[start..end])
-                }
+            return match self.idx(ino).and_then(|i| self.tree.data(i)) {
+                Some(Data::Mem(bytes)) => reply.data(mem_read(bytes, offset, size)),
                 _ => reply.error(Errno::EBADF),
             };
         }
@@ -417,6 +441,14 @@ mod tests {
         assert_eq!(open.read(1, 2).unwrap(), b"34");
         assert_eq!(open.read(5, 100).unwrap(), b"");
         assert_eq!(open.read(99, 100).unwrap(), b"");
+    }
+
+    #[test]
+    fn memory_reads_stay_inside() {
+        assert_eq!(mem_read(b"0123456789", 2, 3), b"234");
+        assert_eq!(mem_read(b"0123456789", 8, 100), b"89");
+        assert_eq!(mem_read(b"0123456789", 10, 1), b"");
+        assert_eq!(mem_read(b"0123456789", u64::MAX, 1), b"");
     }
 
     #[test]

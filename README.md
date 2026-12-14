@@ -89,9 +89,14 @@ peeptree --unpack -e bin,img,trx,chk /src /mnt/flat
 ```
 router.bin
 router.bin.unpacked/
-  0x00000000.uimage         kernel: uImage header + LZMA-compressed Linux
-  0x0023AD30.squashfs       root file system: SquashFS 4.0, xz
-  0x00619188.unknown.bin    28608 bytes not identified by binwalk
+  0x00000000.uimage               kernel: uImage header + LZMA-compressed Linux
+  0x00000000.uimage.out           the kernel, decompressed (7.8 MB)
+  0x00000000.uimage.out.unpacked/
+    0x00777080.cpio               initramfs inside the kernel
+    0x007772A0.dtb                device tree
+    ...
+  0x0023AD30.squashfs             root file system: SquashFS 4.0, xz
+  0x00619188.unknown.bin          28608 bytes not identified by binwalk
 ```
 
 - A part is a byte range of the original, read straight from it: nothing is
@@ -106,10 +111,14 @@ router.bin.unpacked/
 - A file that cannot be read gets an `.unpacked` directory with
   `_unpack_error.txt` saying why.
 - Every file in the view carries extended attributes saying where its data
-  comes from: `user.peeptree.source` (original path), and for parts
-  `user.peeptree.offset`, `user.peeptree.length` and
-  `user.peeptree.description`. Read them with `xattr -l` (macOS) or
-  `getfattr -d` (Linux).
+  comes from: `user.peeptree.source` (original path); for parts
+  `user.peeptree.offset`, `user.peeptree.length`,
+  `user.peeptree.description` and, inside decompressed data,
+  `user.peeptree.cut_from`; for decompressed data
+  `user.peeptree.decompressed_from` and `user.peeptree.description`. Read them
+  with `xattr -l` (macOS) or `getfattr -d` (Linux).
+- In the manifest, `offset` is the offset in the data the part was cut from:
+  the original file, or the decompressed stream its directory unpacks.
 - The manifest lists every part with the original's path, the decimal
   `offset` and binwalk's description in `detail` (kernel version, compression,
   CPU, creation time, ...).
@@ -117,8 +126,22 @@ router.bin.unpacked/
   files larger than `--unpack-max-mib` (default 256) are not scanned. Select
   the files to scan with `-t`/`-e`: binwalk also finds things inside ordinary
   files, such as thumbnails inside JPEGs.
-- Parts are not decompressed or opened yet: the SquashFS above is shown as an
-  image, not as its files.
+- Compressed parts are decompressed in memory and shown next to the part as
+  `NAME.out`, with the extension of their content when it is recognised
+  (`0x00001000.gzip.gz.out.tar`): gzip, zlib, xz, LZMA, bzip2, and the payload
+  of U-Boot images (uncompressed, gzip, bzip2 or LZMA). The decompressed data
+  is scanned again, up to 4 levels deep, and what is found in it goes to a
+  `NAME.out.unpacked` directory.
+- A stream that stops with an error or reaches a limit is kept as far as it
+  got; its description in the manifest says so. One that cannot be
+  decompressed at all gets `NAME.out_error.txt` instead.
+- No decompressed stream grows beyond `--unpack-max-mib`, and all of them
+  together take at most `--unpack-mem-mib` (default 1024) of memory; they are
+  kept for as long as the view is mounted.
+- binwalk sizes a part it cannot measure up to the next part it trusts; parts
+  of low confidence (such as AES or CRC tables) say so in their description.
+- File systems inside parts (SquashFS, cpio, tar) are not opened yet: the
+  SquashFS above is shown as an image, not as its files.
 
 ## Evidence protection
 

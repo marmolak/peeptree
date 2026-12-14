@@ -17,6 +17,10 @@ fuser = "0.20"
 infer = "0.22"
 # trimmed copy, see vendor/binwalk/PEEPTREE.md
 binwalk = { path = "vendor/binwalk" }
+# the versions binwalk uses, so nothing is built twice
+flate2 = "1.0.34"
+xz2 = "0.1.7"
+bzip2 = "0.4.4"
 
 [profile.release]
 lto = true
