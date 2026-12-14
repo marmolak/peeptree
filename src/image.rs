@@ -18,8 +18,10 @@ pub enum EntryKind {
     Symlink(Vec<u8>),
     /// A device, FIFO or socket: listed, not shown as a file.
     Special(String),
-    /// An entry that is not shown, and why (a limit, an error, a bad path).
+    /// An entry that is not shown because of an error or a bad path, and why.
     Omitted(String),
+    /// A file not read because of a memory or size limit, and which.
+    OverLimit(String),
 }
 
 pub struct Entry {

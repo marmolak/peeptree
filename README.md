@@ -23,7 +23,7 @@ peeptree [OPTIONS] <SOURCE> [MOUNTPOINT]
   | `path` | full path: `photos__1__IMG_0001.JPG__large.jpg` | the same |
 
   If a name is still ambiguous (e.g. `a/1/large.jpg` and `b/1/large.jpg`), a hash is added: `1__large~1a2b3c4d.jpg`. A generated name never takes the place of a real file with the same name. Paths that are too long are cut from the left, so the file name stays whole.
-- `--manifest FILE` writes a TSV mapping `name → original path, size, mode, uid, gid, mtime, ctime, dev, ino, nlink, content_type`. The file must not exist and must not lie inside the source. Without `MOUNTPOINT` the manifest is printed to stdout (dry run).
+- `--manifest FILE` writes a TSV mapping `name → original path, size, mode, uid, gid, mtime, ctime, dev, ino, nlink, content_type, offset, detail`, after a first line saying whether it is complete (see [Completeness and errors](#completeness-and-errors)). The file must not exist and must not lie inside the source. Without `MOUNTPOINT` the manifest is printed to stdout (dry run).
 - Symlinks, FIFOs, sockets and devices are skipped (they are counted in the summary). Symlinks are never followed.
 - To unmount, press Ctrl-C in the terminal where peeptree runs.
 
@@ -209,6 +209,39 @@ ax53.bin.unpacked/
   - Names that differ only in case get `~2` on macOS, where names are
     compared without case, and so does a path an archive holds twice.
   - Files inside an image or archive are not scanned by binwalk.
+
+## Completeness and errors
+
+A directory that cannot be read, an entry without metadata, a subdirectory
+the atime guard refuses, a file whose type cannot be detected, or something
+`--unpack` cannot read or decompress means the view, and the manifest, are
+not complete. Peeptree goes on, but says so everywhere:
+
+- **Error report:** every such path with the reason, as TSV:
+  `phase` (`scan` or `unpack`), `kind`, `path` (in the source for `scan`, in
+  the view for `unpack`), `source` (the original file), `message`. It is
+  written to `--error-report FILE`, or with `--manifest FILE` to
+  `FILE.errors.tsv`; like the manifest it must be a new file outside the
+  source. Without either, errors go to stderr only.
+- **`kind`:** `error`, or `limit` for what `--unpack-max-mib` and
+  `--unpack-mem-mib` left out. Limits are your choice and are listed, but do
+  not make a run incomplete.
+- **Status line:** the first line of the manifest and of the report,
+  `#peeptree-manifest` (`#peeptree-errors`) with tab-separated
+  `version=`, `status=complete` or `status=INCOMPLETE`, `scan_errors=`,
+  `unpack_errors=`, `unpack_limits=` (or `unpack=off`), `source=` and
+  `error_report=`. TSV readers that skip `#` comments read the table as
+  before.
+- **`--strict`:** an incomplete run does not mount and exits with status 2;
+  the manifest and the report are still written.
+- **Exit status:** `0` complete, `1` a fatal error (nothing written or
+  mounted), `2` incomplete with `--strict`, `3` incomplete without it (after
+  unmounting, or right away for a dry run).
+
+```sh
+peeptree --strict --manifest ~/case/manifest.tsv /mnt/ro ~/case/flat
+# writes ~/case/manifest.tsv and ~/case/manifest.tsv.errors.tsv
+```
 
 ## Evidence protection
 

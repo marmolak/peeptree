@@ -140,7 +140,7 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
                 }
                 match take(body.len() as u64) {
                     Ok(()) => EntryKind::File(body.to_vec()),
-                    Err(why) => EntryKind::Omitted(why),
+                    Err(why) => EntryKind::OverLimit(why),
                 }
             }
             t => match special_kind(h.mode) {
@@ -168,7 +168,7 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
                 if d.is_empty() && i != src {
                     entries[i].kind = match take(content.len() as u64) {
                         Ok(()) => EntryKind::File(content.clone()),
-                        Err(why) => EntryKind::Omitted(why),
+                        Err(why) => EntryKind::OverLimit(why),
                     };
                 }
             }

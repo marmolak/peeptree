@@ -34,9 +34,15 @@ pub struct Stats {
     pub content_only: u64,
 }
 
+/// Something that could not be scanned: the path, and what was lost and why.
+pub struct ScanError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
 pub struct WalkResult {
     pub files: Vec<Found>,
-    pub errors: Vec<String>,
+    pub errors: Vec<ScanError>,
     pub stats: Stats,
 }
 
@@ -48,7 +54,7 @@ struct Ctx<'a> {
     add_ext: bool,
     guard: &'a AtimeGuard,
     files: Mutex<Vec<Found>>,
-    errors: Mutex<Vec<String>>,
+    errors: Mutex<Vec<ScanError>>,
     dirs: AtomicU64,
     symlinks: AtomicU64,
     special: AtomicU64,
@@ -58,8 +64,11 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn err(&self, msg: String) {
-        self.errors.lock().unwrap().push(msg);
+    fn err(&self, path: &Path, message: String) {
+        self.errors.lock().unwrap().push(ScanError {
+            path: path.to_path_buf(),
+            message,
+        });
     }
 }
 
@@ -117,14 +126,14 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
     ctx.dirs.fetch_add(1, Relaxed);
     let rd = match fs::read_dir(&dir) {
         Ok(rd) => rd,
-        Err(e) => return ctx.err(format!("{}: {e}", dir.display())),
+        Err(e) => return ctx.err(&dir, format!("directory not read: {e}")),
     };
     let mut local = Vec::new();
     for ent in rd {
         let ent = match ent {
             Ok(ent) => ent,
             Err(e) => {
-                ctx.err(format!("{}: {e}", dir.display()));
+                ctx.err(&dir, format!("directory listing incomplete: {e}"));
                 continue;
             }
         };
@@ -141,7 +150,7 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
         let meta = match ent.metadata() {
             Ok(m) => m,
             Err(e) => {
-                ctx.err(format!("{}: {e}", path.display()));
+                ctx.err(&path, format!("left out, no metadata: {e}"));
                 continue;
             }
         };
@@ -153,7 +162,7 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
                 continue;
             }
             if let Err(e) = ctx.guard.check(&path) {
-                ctx.err(e);
+                ctx.err(&path, format!("directory not read: {e}"));
                 continue;
             }
             let dev = meta.dev();
@@ -162,7 +171,7 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
             // A file bind-mounted from elsewhere has a different device.
             if other_dev {
                 if let Err(e) = ctx.guard.check(&path) {
-                    ctx.err(e);
+                    ctx.err(&path, format!("left out: {e}"));
                     continue;
                 }
             }
@@ -180,10 +189,10 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
             if ctx.add_ext && !sniffed {
                 match filter::sniff(&path) {
                     Ok(t) => content = t,
-                    Err(e) => ctx.err(format!(
-                        "{}: cannot read for type detection: {e}",
-                        path.display()
-                    )),
+                    Err(e) => ctx.err(
+                        &path,
+                        format!("shown, but its type could not be detected: {e}"),
+                    ),
                 }
             }
             let rel = path.strip_prefix(ctx.root).unwrap_or(&path).to_path_buf();
@@ -226,11 +235,17 @@ fn select_by_content(
             }
         }
         Err(e) => {
-            ctx.err(format!(
-                "{}: cannot read for type detection: {e}",
-                path.display()
-            ));
-            ctx.mode == MatchMode::Any && name_ok
+            let selected = ctx.mode == MatchMode::Any && name_ok;
+            let effect = if selected {
+                "selected by its name only"
+            } else {
+                "left out"
+            };
+            ctx.err(
+                path,
+                format!("{effect}, its type could not be detected: {e}"),
+            );
+            selected
         }
     }
 }

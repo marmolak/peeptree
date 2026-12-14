@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub struct Part {
@@ -84,6 +85,33 @@ fn gap(offset: u64, bytes: &[u8]) -> Part {
     }
 }
 
+/// Something --unpack could not show in full.
+pub struct Problem {
+    /// Where in the view it is (or would have been).
+    pub path: Vec<u8>,
+    /// The source file whose data it is.
+    pub source: PathBuf,
+    /// A limit chosen by the user (--unpack-max-mib, --unpack-mem-mib)
+    /// rather than an error.
+    pub limit: bool,
+    pub message: String,
+}
+
+/// Why something could not be done, and whether only a limit stopped it.
+pub struct Failure {
+    pub message: String,
+    pub limit: bool,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Failure {
+            message,
+            limit: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Stats {
     /// Files scanned.
@@ -121,6 +149,8 @@ pub struct Stats {
     pub dts: u64,
     /// Files left out because they are larger than the limit.
     pub too_large: u64,
+    /// Everything not shown in full, for the error report.
+    pub problems: Vec<Problem>,
 }
 
 /// Read the whole file, refusing to go on if it changed since the scan.
@@ -286,7 +316,7 @@ const MAX_DEPTH: u32 = 8;
 pub struct PartTree {
     pub part: Part,
     /// None: not a compressed format (or too deep).
-    pub decoded: Option<Result<DecodedTree, String>>,
+    pub decoded: Option<Result<DecodedTree, Failure>>,
     /// The contents of a file system image or archive.
     pub image: Option<Result<image::Image, String>>,
     /// The volumes of a UBI image, and what is found in them.
@@ -386,9 +416,12 @@ fn part_tree(
         let input = &data[part.offset as usize..(part.offset + part.len) as usize];
         let allowed = budget.allowance();
         if allowed == 0 {
-            return Err("not decompressed: the memory limit for --unpack \
-                        (--unpack-mem-mib) is used up"
-                .to_string());
+            return Err(Failure {
+                message: "not decompressed: the memory limit for --unpack (--unpack-mem-mib) \
+                          is used up"
+                    .into(),
+                limit: true,
+            });
         }
         let decoded = decode::decode(m, input, allowed)?;
         budget.spend(decoded.data.len() as u64);
@@ -496,6 +529,9 @@ fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, st
     let format = img.format;
     // image path -> directory node
     let mut dirs: HashMap<Vec<u8>, usize> = HashMap::from([(Vec::new(), dir)]);
+    for p in &img.problems {
+        problem(tree, stats, dir, None, false, p.clone());
+    }
     let mut problems = img.problems;
     for e in img.entries {
         let shown_path = String::from_utf8_lossy(&e.path).into_owned();
@@ -537,13 +573,22 @@ fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, st
             }
             image::EntryKind::Omitted(why) => {
                 stats.fs_omitted += 1;
+                problem(tree, stats, dir, Some(&e.path), false, why.clone());
+                problems.push(format!("{shown_path}: {why}"));
+                continue;
+            }
+            image::EntryKind::OverLimit(why) => {
+                stats.fs_omitted += 1;
+                problem(tree, stats, dir, Some(&e.path), true, why.clone());
                 problems.push(format!("{shown_path}: {why}"));
                 continue;
             }
         };
         if e.path.is_empty() {
             // a file where the root should be: nothing to name it by
-            problems.push("an entry with an empty name (not shown)".into());
+            let msg = "an entry with an empty name (not shown)".to_string();
+            problem(tree, stats, dir, None, false, msg.clone());
+            problems.push(msg);
             continue;
         }
         let (parent_path, name) = split_path(&e.path);
@@ -640,6 +685,9 @@ fn attach_ubi(tree: &mut Tree, dir: usize, slice: usize, u: UbiTree, stats: &mut
     }
     if !u.omitted.is_empty() {
         let mut text = String::from("UBI volumes not shown:\n");
+        for o in &u.omitted {
+            problem(tree, stats, sub, None, true, o.clone());
+        }
         for o in u.omitted {
             text.push_str(&o);
             text.push('\n');
@@ -654,6 +702,31 @@ fn attach_ubi(tree: &mut Tree, dir: usize, slice: usize, u: UbiTree, stats: &mut
             },
         );
     }
+}
+
+/// Record a problem with node `node` (and `inner`, a path inside it).
+fn problem(
+    tree: &Tree,
+    stats: &mut Stats,
+    node: usize,
+    inner: Option<&[u8]>,
+    limit: bool,
+    message: String,
+) {
+    let mut path = tree.path(node);
+    if let Some(inner) = inner {
+        path.push(b'/');
+        path.extend_from_slice(inner);
+    }
+    stats.problems.push(Problem {
+        path,
+        source: tree
+            .source(node)
+            .map(|f| f.path.clone())
+            .unwrap_or_default(),
+        limit,
+        message,
+    });
 }
 
 /// Note in an image's directory listing what is not shown as a file.
@@ -718,6 +791,14 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                 );
             }
             Some(Err(e)) => {
+                problem(
+                    tree,
+                    stats,
+                    slice,
+                    None,
+                    false,
+                    format!("device tree not decompiled: {e}"),
+                );
                 if let Kind::Slice { description, .. } = &mut tree.nodes[slice].kind {
                     description.push_str(&format!("; not decompiled: {e}"));
                 }
@@ -728,6 +809,14 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
             None => {}
             Some(Err(e)) => {
                 stats.images_failed += 1;
+                problem(
+                    tree,
+                    stats,
+                    slice,
+                    None,
+                    false,
+                    format!("could not read it as UBI: {e}"),
+                );
                 let mut name = slice_name.as_bytes().to_vec();
                 name.extend_from_slice(b".unpack_error.txt");
                 let name = tree.free_name(dir, &name);
@@ -746,6 +835,8 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
             None => {}
             Some(Err(e)) => {
                 stats.images_failed += 1;
+                let msg = format!("could not read it as {}: {e}", p.name);
+                problem(tree, stats, slice, None, false, msg.clone());
                 let mut name = slice_name.as_bytes().to_vec();
                 name.extend_from_slice(b".unpack_error.txt");
                 let name = tree.free_name(dir, &name);
@@ -754,7 +845,7 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                     name,
                     Kind::Note {
                         container: slice,
-                        text: format!("could not read it as {}: {e}\n", p.name),
+                        text: format!("{msg}\n"),
                     },
                 );
             }
@@ -768,8 +859,10 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
         }
         match pt.decoded {
             None => {}
-            Some(Err(e)) => {
+            Some(Err(f)) => {
                 stats.decode_failed += 1;
+                let msg = format!("could not decompress: {}", f.message);
+                problem(tree, stats, slice, None, f.limit, msg.clone());
                 let mut name = slice_name.as_bytes().to_vec();
                 name.extend_from_slice(b".out_error.txt");
                 let name = tree.free_name(dir, &name);
@@ -778,7 +871,7 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                     name,
                     Kind::Note {
                         container: slice,
-                        text: format!("could not decompress: {e}\n"),
+                        text: format!("{msg}\n"),
                     },
                 );
             }
@@ -790,9 +883,13 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                 }
                 let mut description =
                     format!("{}: {} -> {} bytes", decoded.how, p.len, decoded.data.len());
-                if let Some(problem) = &decoded.problem {
-                    description.push_str(&format!("; incomplete, {problem}"));
+                if let Some(p) = &decoded.problem {
+                    description.push_str(&format!("; incomplete, {p}"));
                 }
+                let incomplete = decoded
+                    .problem
+                    .clone()
+                    .map(|p| (format!("decompressed incompletely: {p}"), decoded.limited));
                 let name = out_name(slice_name.as_bytes(), &decoded.data);
                 let name = tree.free_name(dir, &name);
                 let blob = tree.add(
@@ -804,6 +901,9 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                         description,
                     },
                 );
+                if let Some((msg, limit)) = incomplete {
+                    problem(tree, stats, blob, None, limit, msg);
+                }
                 if !inner.is_empty() {
                     let sub = add_dir(tree, dir, blob);
                     attach(tree, sub, blob, inner, stats);
@@ -815,8 +915,8 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
 
 /// Scan every file in the root that is not larger than `max_size` and add
 /// what is found to the tree; decompressed data may take `mem_limit` bytes
-/// in all. Errors are returned as messages.
-pub fn unpack(tree: &mut Tree, max_size: u64, mem_limit: u64) -> (Stats, Vec<String>) {
+/// in all. What could not be shown in full is in `Stats::problems`.
+pub fn unpack(tree: &mut Tree, max_size: u64, mem_limit: u64) -> Stats {
     let mut stats = Stats::default();
     let candidates: Vec<usize> = match &tree.nodes[ROOT].kind {
         Kind::Dir { children, .. } => children.clone(),
@@ -827,7 +927,14 @@ pub fn unpack(tree: &mut Tree, max_size: u64, mem_limit: u64) -> (Stats, Vec<Str
         if let Kind::File(f) = &tree.nodes[idx].kind {
             match f.meta.len() {
                 0 => {}
-                n if n > max_size => stats.too_large += 1,
+                n if n > max_size => {
+                    stats.too_large += 1;
+                    let msg = format!(
+                        "not scanned by --unpack: {n} bytes, larger than --unpack-max-mib ({} MiB)",
+                        max_size >> 20
+                    );
+                    problem(tree, &mut stats, idx, None, true, msg);
+                }
                 _ => todo.push(idx),
             }
         }
@@ -859,7 +966,6 @@ pub fn unpack(tree: &mut Tree, max_size: u64, mem_limit: u64) -> (Stats, Vec<Str
             .collect()
     });
 
-    let mut errors = Vec::new();
     // In tree order, so the names of the new directories are deterministic.
     for idx in todo {
         let parts = match found.remove(&idx).expect("scanned") {
@@ -867,11 +973,8 @@ pub fn unpack(tree: &mut Tree, max_size: u64, mem_limit: u64) -> (Stats, Vec<Str
             Ok(p) => p,
             Err(e) => {
                 // Say so in the view too, where the parts would have been.
-                let path = tree.source(idx).map(|f| f.path.display().to_string());
-                let msg = format!(
-                    "{}: cannot read for --unpack: {e}",
-                    path.unwrap_or_default()
-                );
+                let msg = format!("cannot be read for --unpack: {e}");
+                problem(tree, &mut stats, idx, None, false, msg.clone());
                 let dir = add_dir(tree, ROOT, idx);
                 tree.add(
                     dir,
@@ -881,7 +984,6 @@ pub fn unpack(tree: &mut Tree, max_size: u64, mem_limit: u64) -> (Stats, Vec<Str
                         text: format!("{msg}\n"),
                     },
                 );
-                errors.push(msg);
                 continue;
             }
         };
@@ -889,7 +991,7 @@ pub fn unpack(tree: &mut Tree, max_size: u64, mem_limit: u64) -> (Stats, Vec<Str
         stats.containers += 1;
         attach(tree, dir, idx, parts, &mut stats);
     }
-    (stats, errors)
+    stats
 }
 
 #[cfg(test)]

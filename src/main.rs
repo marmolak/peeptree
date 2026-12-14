@@ -99,6 +99,15 @@ struct Cli {
     /// Write the name -> original path mapping (TSV) to this new file
     #[arg(long, value_name = "FILE")]
     manifest: Option<PathBuf>,
+    /// Write what could not be scanned or unpacked, with the reasons, to this
+    /// new file (TSV) [default with --manifest: MANIFEST.errors.tsv]
+    #[arg(long, value_name = "FILE")]
+    error_report: Option<PathBuf>,
+    /// Do not mount, and exit with status 2, if anything could not be scanned
+    /// or unpacked (limits excepted); the manifest and report are still
+    /// written
+    #[arg(long)]
+    strict: bool,
     /// Let other users see the mount (needs user_allow_other in /etc/fuse.conf)
     #[arg(long)]
     allow_other: bool,
@@ -113,14 +122,28 @@ struct Cli {
     minimal_mount: bool,
 }
 
+/// Exit statuses: 0 complete, 1 a fatal error, 2 --strict refused to mount
+/// an incomplete view, 3 done but incomplete (see the error report).
+const EXIT_STRICT: i32 = 2;
+const EXIT_INCOMPLETE: i32 = 3;
+
 fn main() {
-    if let Err(e) = run(Cli::parse()) {
-        eprintln!("peeptree: {e}");
-        std::process::exit(1);
+    match run(Cli::parse()) {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("peeptree: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
-fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
+/// Create a new output file outside the source, before the scan.
+fn create_output(path: &Path, source: &Path) -> Result<File, Box<dyn Error>> {
+    ensure_outside(path, source)?;
+    Ok(File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?)
+}
+
+fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     let signals = signals::install()?;
     if let Some(n) = cli.threads {
         rayon::ThreadPoolBuilder::new()
@@ -131,7 +154,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         for (name, exts) in filter::PRESETS {
             println!("{name}: {}", exts.join(", "));
         }
-        return Ok(());
+        return Ok(0);
     }
     let source = cli
         .source
@@ -153,10 +176,18 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 
     // Fail before the (possibly long) scan, not after it.
     let manifest_file = match &cli.manifest {
-        Some(path) => {
-            ensure_outside(path, &source)?;
-            Some(File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?)
-        }
+        Some(path) => Some(create_output(path, &source)?),
+        None => None,
+    };
+    let report_path = cli.error_report.clone().or_else(|| {
+        cli.manifest.as_ref().map(|m| {
+            let mut p = m.clone().into_os_string();
+            p.push(".errors.tsv");
+            PathBuf::from(p)
+        })
+    });
+    let report_file = match &report_path {
+        Some(path) => Some(create_output(path, &source)?),
         None => None,
     };
 
@@ -221,7 +252,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     }
 
     for e in &res.errors {
-        eprintln!("peeptree: {e}");
+        eprintln!("peeptree: {}: {}", e.path.display(), e.message);
     }
     let s = &res.stats;
     if ext_filter.is_some() {
@@ -253,15 +284,22 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         res.errors.len()
     );
 
+    let mut problems = Vec::new();
     if cli.unpack {
         let t1 = Instant::now();
-        let (u, errors) = unpack::unpack(
+        let mut u = unpack::unpack(
             &mut tree,
             cli.unpack_max_mib.saturating_mul(1 << 20),
             cli.unpack_mem_mib.saturating_mul(1 << 20),
         );
-        for e in &errors {
-            eprintln!("peeptree: {e}");
+        problems = std::mem::take(&mut u.problems);
+        let errors: Vec<_> = problems.iter().filter(|p| !p.limit).collect();
+        for p in &errors {
+            eprintln!(
+                "peeptree: unpack: {}: {}",
+                String::from_utf8_lossy(&p.path),
+                p.message
+            );
         }
         eprintln!(
             "peeptree: unpack: {} of {} scanned files contain embedded data, {} parts ({} not \
@@ -305,19 +343,56 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
         }
     }
 
+    let status = manifest::Status {
+        source: source.as_os_str().as_bytes().to_vec(),
+        scan_errors: res.errors.len(),
+        unpack_errors: cli
+            .unpack
+            .then(|| problems.iter().filter(|p| !p.limit).count()),
+        unpack_limits: problems.iter().filter(|p| p.limit).count(),
+        report: report_path
+            .as_ref()
+            .map(|p| p.as_os_str().as_bytes().to_vec()),
+    };
+    if let (Some(path), Some(f)) = (&report_path, report_file) {
+        manifest::write_report(BufWriter::new(f), &status, &res.errors, &problems)?;
+        eprintln!("peeptree: error report written to {}", path.display());
+    }
     if let (Some(path), Some(f)) = (&cli.manifest, manifest_file) {
-        manifest::write(BufWriter::new(f), &tree)?;
+        manifest::write(BufWriter::new(f), &tree, &status)?;
         eprintln!("peeptree: manifest written to {}", path.display());
     }
+    if !status.complete() {
+        let unpack_errors = status.unpack_errors.unwrap_or(0);
+        eprintln!(
+            "peeptree: INCOMPLETE: {} paths could not be scanned and {} could not be unpacked{}",
+            status.scan_errors,
+            unpack_errors,
+            match &report_path {
+                Some(p) => format!(" (see {})", p.display()),
+                None => String::new(),
+            }
+        );
+    }
+    let code = match (status.complete(), cli.strict) {
+        (true, _) => 0,
+        (false, false) => EXIT_INCOMPLETE,
+        (false, true) => EXIT_STRICT,
+    };
 
     let Some(mountpoint) = cli.mountpoint.clone() else {
         if cli.manifest.is_none() {
-            manifest::write(BufWriter::new(std::io::stdout().lock()), &tree)?;
+            manifest::write(BufWriter::new(std::io::stdout().lock()), &tree, &status)?;
         }
-        return Ok(());
+        return Ok(code);
     };
+    if code == EXIT_STRICT {
+        eprintln!("peeptree: --strict: not mounting an incomplete view");
+        return Ok(code);
+    }
     let config = mount_config(&cli, &source);
-    mount(tree, &mountpoint, &config, signals)
+    mount(tree, &mountpoint, &config, signals)?;
+    Ok(code)
 }
 
 /// Never write anything into the evidence.

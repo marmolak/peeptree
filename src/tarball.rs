@@ -60,7 +60,7 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
                             let d = d.clone();
                             match take(d.len() as u64) {
                                 Ok(()) => EntryKind::File(d),
-                                Err(why) => EntryKind::Omitted(why),
+                                Err(why) => EntryKind::OverLimit(why),
                             }
                         }
                         _ => EntryKind::Omitted("hard link to a file that is not shown".into()),
@@ -77,7 +77,7 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
             EntryType::Regular | EntryType::Continuous | EntryType::GNUSparse => {
                 let size = e.size();
                 match take(size) {
-                    Err(why) => EntryKind::Omitted(why),
+                    Err(why) => EntryKind::OverLimit(why),
                     Ok(()) => {
                         let mut d = Vec::with_capacity(size as usize);
                         match e.read_to_end(&mut d) {

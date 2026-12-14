@@ -1,6 +1,8 @@
 //! TSV mapping of flat names back to the original files.
 
 use crate::tree::{Kind, Tree};
+use crate::unpack::Problem;
+use crate::walk::ScanError;
 use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -41,7 +43,8 @@ pub fn escape(bytes: &[u8]) -> String {
 /// binwalk's description; decompressed streams say how they were made.
 /// Files from a SquashFS image have the owner, mode and mtime the image
 /// records, and no ctime, dev, ino or nlink.
-pub fn write(mut w: impl Write, tree: &Tree) -> io::Result<()> {
+pub fn write(mut w: impl Write, tree: &Tree, status: &Status) -> io::Result<()> {
+    writeln!(w, "{}", status.line())?;
     writeln!(
         w,
         "name\toriginal_path\tsize\tmode\tuid\tgid\tmtime\tctime\tdev\tino\tnlink\tcontent_type\toffset\tdetail"
@@ -128,6 +131,91 @@ pub fn write(mut w: impl Write, tree: &Tree) -> io::Result<()> {
             content_type,
             offset,
             escape(detail.as_bytes()),
+        )?;
+    }
+    w.flush()
+}
+
+/// How complete a run was: the first line of the manifest.
+pub struct Status {
+    pub source: Vec<u8>,
+    pub scan_errors: usize,
+    /// None when --unpack was not used.
+    pub unpack_errors: Option<usize>,
+    pub unpack_limits: usize,
+    /// Where the error report is, or None when it went to stderr only.
+    pub report: Option<Vec<u8>>,
+}
+
+impl Status {
+    /// Errors (not limits) mean the manifest does not list everything.
+    pub fn complete(&self) -> bool {
+        self.scan_errors == 0 && self.unpack_errors.unwrap_or(0) == 0
+    }
+
+    /// `#peeptree-manifest` and tab-separated key=value pairs, so that a
+    /// reader can tell a complete manifest from an incomplete one without
+    /// the error report; TSV readers skip it as a comment.
+    pub fn line(&self) -> String {
+        let mut l = format!(
+            "#peeptree-manifest\tversion={}\tstatus={}\tscan_errors={}",
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            if self.complete() {
+                "complete"
+            } else {
+                "INCOMPLETE"
+            },
+            self.scan_errors
+        );
+        match self.unpack_errors {
+            Some(n) => l.push_str(&format!(
+                "\tunpack_errors={n}\tunpack_limits={}",
+                self.unpack_limits
+            )),
+            None => l.push_str("\tunpack=off"),
+        }
+        l.push_str(&format!("\tsource={}", escape(&self.source)));
+        match &self.report {
+            Some(r) => l.push_str(&format!("\terror_report={}", escape(r))),
+            None => l.push_str("\terror_report=stderr"),
+        }
+        l
+    }
+}
+
+/// The error report: one row per path that could not be scanned, or shown
+/// in full by --unpack, with the reason. `kind` is `error`, or `limit` for
+/// what --unpack-max-mib or --unpack-mem-mib left out.
+pub fn write_report(
+    mut w: impl Write,
+    status: &Status,
+    scan: &[ScanError],
+    unpack: &[Problem],
+) -> io::Result<()> {
+    writeln!(
+        w,
+        "{}",
+        status
+            .line()
+            .replace("#peeptree-manifest", "#peeptree-errors")
+    )?;
+    writeln!(w, "phase\tkind\tpath\tsource\tmessage")?;
+    for e in scan {
+        let path = escape(e.path.as_os_str().as_bytes());
+        writeln!(
+            w,
+            "scan\terror\t{path}\t{path}\t{}",
+            escape(e.message.as_bytes())
+        )?;
+    }
+    for p in unpack {
+        writeln!(
+            w,
+            "unpack\t{}\t{}\t{}\t{}",
+            if p.limit { "limit" } else { "error" },
+            escape(&p.path),
+            escape(p.source.as_os_str().as_bytes()),
+            escape(p.message.as_bytes())
         )?;
     }
     w.flush()

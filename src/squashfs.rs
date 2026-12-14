@@ -62,7 +62,7 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
                 EntryKind::Symlink(link.as_os_str().as_bytes().to_vec())
             }
             BackhandInnerNode::File(file) => match take(file.file_len() as u64) {
-                Err(why) => EntryKind::Omitted(why),
+                Err(why) => EntryKind::OverLimit(why),
                 Ok(()) => match fs.file_data(file) {
                     Ok(bytes) => EntryKind::File(bytes),
                     Err(e) => EntryKind::Omitted(format!("cannot be read: {e}")),
@@ -142,7 +142,7 @@ mod tests {
         let img = sample_image();
         let fs = read(&img, |_| Err("over the limit".into())).unwrap();
         let passwd = fs.entries.iter().find(|e| e.path == b"etc/passwd").unwrap();
-        assert!(matches!(&passwd.kind, EntryKind::Omitted(why) if why == "over the limit"));
+        assert!(matches!(&passwd.kind, EntryKind::OverLimit(why) if why == "over the limit"));
     }
 
     #[test]

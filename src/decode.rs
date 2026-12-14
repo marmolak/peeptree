@@ -35,6 +35,14 @@ pub struct Decoded {
     pub how: String,
     /// Set when the output is incomplete: an error part way, or the limit.
     pub problem: Option<String>,
+    /// The problem is the size limit, not damaged data.
+    pub limited: bool,
+}
+
+const CUT_OFF: &str = "cut off at the ";
+
+fn limited(problem: &Option<String>) -> bool {
+    problem.as_deref().is_some_and(|p| p.starts_with(CUT_OFF))
 }
 
 const UIMAGE_HEADER: usize = 64;
@@ -51,6 +59,7 @@ pub fn decode(method: Method, input: &[u8], limit: u64) -> Result<Decoded, Strin
                 (_, problem) => Ok(Decoded {
                     data,
                     how: name(m).into(),
+                    limited: limited(&problem),
                     problem,
                 }),
             }
@@ -78,7 +87,7 @@ fn drain(mut r: impl Read, limit: u64) -> (Vec<u8>, Option<String>) {
         Ok(_) if out.len() as u64 > limit => {
             out.truncate(limit as usize);
             let mib = limit >> 20;
-            (out, Some(format!("cut off at the {mib} MiB limit")))
+            (out, Some(format!("{CUT_OFF}{mib} MiB limit")))
         }
         Ok(_) => (out, None),
         Err(e) => (out, Some(format!("stopped by an error: {e}"))),
@@ -112,10 +121,16 @@ fn uimage(input: &[u8], limit: u64) -> Result<Decoded, String> {
     let method = match input[31] {
         0 => {
             let n = (payload.len() as u64).min(limit) as usize;
+            let cut = n < payload.len();
             return Ok(Decoded {
                 data: payload[..n].to_vec(),
                 how: "uImage payload, not compressed".into(),
-                problem: short,
+                limited: cut,
+                problem: if cut {
+                    Some(format!("{CUT_OFF}{} MiB limit", limit >> 20))
+                } else {
+                    short
+                },
             });
         }
         1 => Method::Gzip,
@@ -130,6 +145,7 @@ fn uimage(input: &[u8], limit: u64) -> Result<Decoded, String> {
     Ok(Decoded {
         data,
         how: format!("uImage payload, {}", name(method)),
+        limited: limited(&problem),
         problem: problem.or(short),
     })
 }
@@ -175,6 +191,7 @@ mod tests {
         let text = vec![b'a'; 10_000];
         let d = decode(Method::Gzip, &gzip(&text), 1000).unwrap();
         assert_eq!(d.data.len(), 1000);
+        assert!(d.limited);
         assert!(d.problem.unwrap().contains("limit"));
     }
 
