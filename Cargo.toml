@@ -4,7 +4,7 @@ version = "8.0.0"
 edition = "2021"
 rust-version = "1.90"
 license = "MIT"
-description = "Read-only flat FUSE view of a whole directory tree (forensic use)"
+description = "Read-only FUSE view for forensics: a whole directory tree flattened, and firmware taken apart"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }

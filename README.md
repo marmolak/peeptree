@@ -2,7 +2,38 @@
 
 <p align="center"><img src="docs/logo.jpg" alt="Peeptree logo: the name across a glowing keyhole" width="640"></p>
 
-A read-only, flat view of a whole directory tree over FUSE, made for forensic browsing.
+Peeptree is a read-only FUSE view made for forensic work, on macOS and
+Linux. It does two things:
+
+- **Flattens a directory tree.** Every file of a whole tree is shown in one
+  directory, under names that stay unique and deterministic, so it can be
+  browsed, previewed and searched at once. Filters by type select what is
+  shown. See [Flat view](#flat-view).
+- **Takes firmware apart.** With `--unpack`, peeptree finds what is embedded
+  in files (router and IoT firmware, kernels, flash dumps) and shows it as
+  virtual directories, with nothing extracted to disk:
+  - parts found by binwalk;
+  - decompressed streams;
+  - the files of SquashFS images and of cpio and tar archives;
+  - UBI volumes;
+  - the images of U-Boot FIT;
+  - device trees as source text.
+
+  The firmware is treated as hostile input, with memory limits and links
+  that cannot lead out of the view. See [Unpacking firmware](#unpacking-firmware).
+
+```sh
+peeptree /mnt/evidence ~/case/flat                           # every file in one directory
+peeptree --unpack -e bin,img,trx /mnt/evidence ~/case/fw     # firmware files, taken apart
+```
+
+Either way, nothing is written to the evidence, and peeptree refuses a
+source whose access times would change (see
+[Evidence protection](#evidence-protection)). A manifest, an SQLite index
+and an error report record what was shown, where it came from, and whether
+anything is missing.
+
+## Flat view
 
 ```
 peeptree [OPTIONS] <SOURCE> [MOUNTPOINT]
@@ -21,10 +52,10 @@ peeptree [OPTIONS] <SOURCE> [MOUNTPOINT]
 - `--manifest FILE` writes a TSV mapping `name → original path, size, mode, uid, gid, mtime, ctime, dev, ino, nlink, content_type, offset, detail`, after a first line saying whether it is complete (see [Completeness and errors](#completeness-and-errors)). The file must not exist and must not lie inside the source. Without `MOUNTPOINT` the manifest is printed to stdout (dry run).
 - `--index FILE` writes the same, and more, as an SQLite database (see [Index](#index)); with `--manifest FILE` it goes to `FILE.sqlite` unless `--index` says otherwise.
 - Every file peeptree writes (manifest, error report, index) is new (it refuses to overwrite), outside the source, and readable by its owner only (mode 600): it holds case data.
-- Symlinks, FIFOs, sockets and devices are skipped (they are counted in the summary). Symlinks are never followed.
+- Symlinks, FIFOs, sockets and devices in the source are skipped (they are counted in the summary). Symlinks are never followed.
 - To unmount, press Ctrl-C in the terminal where peeptree runs.
 
-## Filtering
+### Filtering
 
 ```sh
 peeptree -t images,videos /src /mnt/flat            # ready-made groups, by extension
@@ -46,7 +77,7 @@ peeptree --list-types                               # print the groups and their
   When matching by content, the recognised MIME type is written to the `content_type` column of the manifest. The summary says how many files were selected only by their content, i.e. how many have an extension that does not match their content. Formats `infer` does not know (e.g. MPEG-TS `.mts`) are not found in `content` mode, but they are in `any` mode.
 - **Name collisions** are counted only among the files that passed the filter.
 
-## Extensions from content
+### Extensions from content
 
 `--add-ext` appends the extension of the recognised content type when a file's
 name does not fit it. The original name stays visible, so a renamed or

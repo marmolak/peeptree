@@ -53,12 +53,15 @@ enum CaseMode {
     Insensitive,
 }
 
-/// Read-only flat view of a whole directory tree, for browsing evidence.
+/// Read-only view of evidence: a whole directory tree flattened, and
+/// firmware taken apart.
 ///
 /// Every regular file below SOURCE appears directly in MOUNTPOINT. Names that
 /// occur more than once are told apart as chosen by --names (by default the
-/// parent directory is prepended: IMG_0001.JPG__large.jpg). Without
-/// MOUNTPOINT only the manifest is printed.
+/// parent directory is prepended: IMG_0001.JPG__large.jpg). With --unpack,
+/// what is embedded in files (firmware: kernels, SquashFS, UBI, FIT, cpio,
+/// tar, compressed streams) is shown in virtual NAME.unpacked directories.
+/// Without MOUNTPOINT only the manifest is printed.
 #[derive(Parser)]
 // Releases are numbered 1, 2, 3, ...; Cargo needs semver, so only the major
 // part of the package version is shown.
