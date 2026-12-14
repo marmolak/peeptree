@@ -1,11 +1,6 @@
 # Peeptree
 
-```
-  [0x7F]  ///////////  P E E P T R E E  ///////////  [0x01]
-  ============================================================
-     >>> RECURSIVE SCAN :: FLAT VIEW :: READ-ONLY MOUNT <<<
-  ============================================================
-```
+<p align="center"><img src="docs/logo.jpg" alt="Peeptree logo: the name across a glowing keyhole" width="640"></p>
 
 A read-only, flat view of a whole directory tree over FUSE, made for forensic browsing.
 
