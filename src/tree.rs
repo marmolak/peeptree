@@ -2,7 +2,7 @@
 //! --unpack, a virtual `<name>.unpacked` directory next to each file that has
 //! embedded parts. Nodes are never removed; a node's index + 1 is its inode.
 
-use crate::naming::fold;
+use crate::naming::{self, fold};
 use crate::walk::Found;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -162,6 +162,15 @@ impl Tree {
         idx
     }
 
+    /// The children of directory `idx`, in the order they were added.
+    #[cfg(test)]
+    pub fn children_of(&self, idx: usize) -> impl Iterator<Item = usize> + '_ {
+        match &self.nodes[idx].kind {
+            Kind::Dir { children, .. } => children.iter().copied(),
+            _ => [].iter().copied(),
+        }
+    }
+
     pub fn child(&self, parent: usize, name: &[u8]) -> Option<usize> {
         match &self.nodes.get(parent)?.kind {
             Kind::Dir { index, .. } => index.get(&fold(name, self.fold_case)).copied(),
@@ -169,7 +178,8 @@ impl Tree {
         }
     }
 
-    /// `wanted`, or `wanted~2`, `wanted~3`, ... whichever is free in `parent`.
+    /// `wanted`, or `wanted~2`, `wanted~3`, ... whichever is free in `parent`;
+    /// a name longer than NAME_MAX is shortened first ([`naming::fit`]).
     pub fn free_name(&self, parent: usize, wanted: &[u8]) -> OsString {
         self.free_name_with(parent, wanted, &|_| false)
     }
@@ -181,14 +191,29 @@ impl Tree {
         wanted: &[u8],
         taken: &dyn Fn(&[u8]) -> bool,
     ) -> OsString {
-        let mut name = wanted.to_vec();
+        let mut name = naming::fit(wanted, naming::NAME_MAX);
         let mut n = 1;
         while self.child(parent, &name).is_some() || taken(&name) {
             n += 1;
-            name = wanted.to_vec();
-            name.extend_from_slice(format!("~{n}").as_bytes());
+            let suffix = format!("~{n}");
+            name = naming::fit(wanted, naming::NAME_MAX - suffix.len());
+            name.extend_from_slice(suffix.as_bytes());
         }
         OsString::from(std::ffi::OsStr::from_bytes(&name))
+    }
+
+    /// Path of node `idx` below the directory of image `container` that it
+    /// is in, as shown in the view (names may differ from the image's).
+    pub fn path_in_view_of_image(&self, idx: usize, container: usize) -> Vec<u8> {
+        let in_image = |d: usize| matches!(self.nodes[d].kind, Kind::Dir { of: Some(c), .. } if c == container);
+        let mut parts = vec![self.nodes[idx].name.as_bytes()];
+        let mut d = self.nodes[idx].parent;
+        while d != ROOT && in_image(d) && in_image(self.nodes[d].parent) {
+            parts.push(self.nodes[d].name.as_bytes());
+            d = self.nodes[d].parent;
+        }
+        parts.reverse();
+        parts.join(&b'/')
     }
 
     /// Path below the mount point, e.g. `fw.bin.unpacked/0x00000040.uimage`.
@@ -283,5 +308,25 @@ mod tests {
         );
         assert_eq!(t.path(s), b"Fw.bin.unpacked/0x00000040.uimage");
         assert_eq!(t.child(s, b"x"), None);
+    }
+
+    #[test]
+    fn free_names_fit_name_max() {
+        let mut t = Tree::new(false);
+        let long = "a".repeat(254);
+        let note = || Kind::Note {
+            container: ROOT,
+            text: String::new(),
+        };
+        let first = t.free_name(ROOT, long.as_bytes());
+        assert_eq!(first.len(), 254);
+        t.add(ROOT, first, note());
+        // taken: "~2" would make it 256 bytes
+        let second = t.free_name(ROOT, long.as_bytes());
+        assert!(second.len() <= 255, "{}", second.len());
+        assert!(second.as_bytes().ends_with(b"~2"));
+        t.add(ROOT, second, note());
+        let third = t.free_name(ROOT, long.as_bytes());
+        assert!(third.len() <= 255 && third.as_bytes().ends_with(b"~3"));
     }
 }

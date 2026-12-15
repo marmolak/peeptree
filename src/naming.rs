@@ -9,7 +9,8 @@
 use clap::ValueEnum;
 use std::collections::{HashMap, HashSet};
 
-const NAME_MAX: usize = 255;
+/// The longest file name macOS and Linux take; FUSE refuses longer ones.
+pub const NAME_MAX: usize = 255;
 /// Joins directory names and the basename in `parent` and `path` names.
 const SEP: &[u8] = b"__";
 
@@ -156,6 +157,23 @@ fn by_parent(rel: &[u8], base: &[u8]) -> Option<Vec<u8>> {
 
 fn by_path(rel: &[u8], base: &[u8]) -> Option<Vec<u8>> {
     Some(prefixed(&dirs(rel).join(SEP), base))
+}
+
+/// `name` if it is at most `max` bytes long, else its start, `~`, a hash of
+/// the whole name and its extension: `very_long_na~1a2b3c4d.bin`. Names
+/// that differ only after the cut still differ.
+pub fn fit(name: &[u8], max: usize) -> Vec<u8> {
+    if name.len() <= max {
+        return name.to_vec();
+    }
+    let tag = format!("{:08x}", fnv1a64(name) >> 32);
+    let (stem, ext) = split_ext(name);
+    let room = max.saturating_sub(1 + tag.len() + ext.len());
+    let mut out = truncate(stem, room).to_vec();
+    out.push(b'~');
+    out.extend_from_slice(tag.as_bytes());
+    out.extend_from_slice(ext);
+    out
 }
 
 fn tagged(base: &[u8], tag: &str) -> Vec<u8> {
@@ -392,5 +410,19 @@ mod tests {
     fn deterministic() {
         let rels = ["a/x", "b/x", "c/x", "d/y"];
         assert_eq!(run(&rels, true), run(&rels, true));
+    }
+
+    #[test]
+    fn long_names_fit_and_stay_apart() {
+        let a = [b"x".repeat(400), b".bin".to_vec()].concat();
+        let b = [b"x".repeat(401), b".bin".to_vec()].concat();
+        let (fa, fb) = (fit(&a, NAME_MAX), fit(&b, NAME_MAX));
+        assert!(fa.len() <= NAME_MAX && fb.len() <= NAME_MAX);
+        assert_ne!(fa, fb);
+        assert!(fa.ends_with(b".bin"));
+        assert_eq!(fit(b"short.txt", NAME_MAX), b"short.txt");
+        let z = "\u{17e}".repeat(200);
+        let fz = fit(z.as_bytes(), 100);
+        assert!(fz.len() <= 100 && std::str::from_utf8(&fz).is_ok());
     }
 }

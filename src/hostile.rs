@@ -508,5 +508,49 @@ fn parts_are_paid_for_before_any_is_looked_into() {
     let got = analyze(&bw, &data, 0, &budget);
     assert_eq!(got.len() as u64, n);
     assert!(got.iter().all(|p| p.limit.is_none()));
-    assert!(got.iter().any(|p| matches!(&p.decoded, Some(Err(f)) if f.limit)));
+    assert!(got
+        .iter()
+        .any(|p| matches!(&p.decoded, Some(Err(f)) if f.limit)));
+}
+
+#[test]
+fn names_longer_than_name_max_are_shortened() {
+    // a file in a directory, both with names of 300 bytes, and one that
+    // keeps its name
+    let dir_name = "d".repeat(300);
+    let file_name = "f".repeat(300) + ".txt";
+    let path = format!("{dir_name}/{file_name}");
+    let mut archive = cpio::tests::newc(&path, 0o100644, 1, 1, b"x");
+    archive.extend(cpio::tests::newc("etc/passwd", 0o100644, 2, 1, b"y"));
+    archive.extend(cpio::tests::newc("TRAILER!!!", 0, 0, 1, b""));
+    let img = cpio::read(&archive, free).unwrap();
+    // the archive (a part of a file) and its directory, as attach makes them
+    let mut tree = Tree::new(false);
+    let slice = tree.add(
+        ROOT,
+        "x.cpio".into(),
+        Kind::Note {
+            container: ROOT,
+            text: String::new(),
+        },
+    );
+    let dir = tree.add(ROOT, "x.cpio.unpacked".into(), new_dir(slice, None));
+    let mut stats = Stats::default();
+    attach_image(&mut tree, dir, slice, img, &mut stats);
+    let d = tree
+        .children_of(dir)
+        .find(|&c| tree.nodes[c].name.len() > 200)
+        .unwrap();
+    assert!(tree.nodes[d].name.len() <= crate::naming::NAME_MAX);
+    let f = tree.children_of(d).next().unwrap();
+    let name = tree.nodes[f].name.as_bytes();
+    assert!(name.len() <= crate::naming::NAME_MAX);
+    assert!(name.ends_with(b".txt"), "{name:?}");
+    // the manifest says where it is in the image; an entry with its own
+    // path says nothing
+    let rows: Vec<_> = crate::manifest::tree_rows(&tree).collect();
+    let detail = |id: usize| &rows.iter().find(|r| r.id == id as u64 + 1).unwrap().detail;
+    assert_eq!(detail(f), &format!("path in the image: {path}"));
+    let etc = tree.child(dir, b"etc").unwrap();
+    assert_eq!(detail(tree.child(etc, b"passwd").unwrap()), "");
 }

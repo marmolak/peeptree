@@ -280,6 +280,12 @@ ax53.bin.unpacked/
     directory.
   - Names that differ only in case get `~2` on macOS, where names are
     compared without case, and so does a path an archive holds twice.
+  - Names longer than 255 bytes, which macOS and Linux cannot open, are
+    shortened to their start, `~`, a hash of the whole name and the
+    extension (`firmware_with_a_ver~1a2b3c4d.bin`); this applies to every
+    name `--unpack` makes, including FIT image names.
+  - An entry shown under another path than it has in the image (renamed for
+    either reason) has `path in the image: ...` in the manifest's `detail`.
   - Files inside an image or archive are not scanned by binwalk.
 
 ## Index

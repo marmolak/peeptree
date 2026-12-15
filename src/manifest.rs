@@ -130,6 +130,23 @@ pub fn tree_rows(tree: &Tree) -> impl Iterator<Item = Row> + '_ {
                     "symlink"
                 }
             };
+            // An entry of an image renamed in the view (a name too long, or
+            // one that collides) says where it is in the image.
+            if let Kind::FsFile {
+                container, fs_path, ..
+            }
+            | Kind::Symlink {
+                container, fs_path, ..
+            } = &node.kind
+            {
+                if tree.path_in_view_of_image(idx, *container) != *fs_path {
+                    if !detail.is_empty() {
+                        detail.push_str("; ");
+                    }
+                    detail.push_str("path in the image: ");
+                    detail.push_str(&String::from_utf8_lossy(fs_path));
+                }
+            }
             let size = match &node.kind {
                 Kind::Symlink { target, .. } => target.len() as u64,
                 _ => tree.data(idx).map_or(0, |d| d.len()),
