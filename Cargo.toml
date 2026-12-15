@@ -1,6 +1,6 @@
 [package]
 name = "peeptree"
-version = "12.0.0"
+version = "13.0.0"
 edition = "2021"
 rust-version = "1.90"
 license = "MIT"

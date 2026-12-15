@@ -855,7 +855,7 @@ dependencies = [
 
 [[package]]
 name = "peeptree"
-version = "12.0.0"
+version = "13.0.0"
 dependencies = [
  "backhand",
  "binwalk",
