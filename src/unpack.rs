@@ -317,7 +317,7 @@ pub struct PartTree {
     /// uncompressed one.
     pub sub: Option<Vec<PartTree>>,
     /// Source text of a plain device tree.
-    pub dts: Option<Result<String, String>>,
+    pub dts: Option<Result<fit::Dts, fit::Refused>>,
     /// Why this part is the rest of the data, not looked into: the memory
     /// limit ran out before its parts could be shown.
     pub limit: Option<String>,
@@ -515,7 +515,8 @@ fn part_tree(
         _ => None,
     };
     // A plain device tree (not a FIT) gets its source text.
-    let dts = (part.name == "dtb" && sub.is_none()).then(|| fit::to_dts(input));
+    let dts = (part.name == "dtb" && sub.is_none())
+        .then(|| fit::to_dts(input, |n| budget.take(n), budget.per_stream as usize));
     PartTree {
         part,
         decoded,
@@ -877,8 +878,21 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
             attach(tree, d, slice, sub, stats);
         }
         match pt.dts {
-            Some(Ok(text)) => {
+            Some(Ok(dts)) => {
                 stats.dts += 1;
+                let mut description =
+                    "device tree source, decompiled by peeptree (as dtc -I dtb -O dts)".to_string();
+                if let Some(why) = dts.cut {
+                    description.push_str(&format!("; cut short: {why}"));
+                    problem(
+                        tree,
+                        stats,
+                        slice,
+                        None,
+                        true,
+                        format!("device tree source cut short: {why}"),
+                    );
+                }
                 // fdt@board.dtb -> fdt@board.dts, 0x007772A0.dtb -> 0x007772A0.dts
                 let base = slice_name.as_bytes();
                 let mut name = base.strip_suffix(b".dtb").unwrap_or(base).to_vec();
@@ -889,10 +903,8 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                     name,
                     Kind::Blob {
                         container: slice,
-                        data: text.into_bytes(),
-                        description: "device tree source, decompiled by peeptree (as dtc -I dtb \
-                                      -O dts)"
-                            .into(),
+                        data: dts.text.into_bytes(),
+                        description,
                     },
                 );
             }
@@ -902,11 +914,11 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                     stats,
                     slice,
                     None,
-                    false,
-                    format!("device tree not decompiled: {e}"),
+                    e.limit,
+                    format!("device tree not decompiled: {}", e.message),
                 );
                 if let Kind::Slice { description, .. } = &mut tree.nodes[slice].kind {
-                    description.push_str(&format!("; not decompiled: {e}"));
+                    description.push_str(&format!("; not decompiled: {}", e.message));
                 }
             }
             None => {}

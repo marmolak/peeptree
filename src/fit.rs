@@ -12,10 +12,22 @@ const PROP: u32 = 3;
 const NOP: u32 = 4;
 const END: u32 = 9;
 
+use std::fmt::{self, Write};
+
 /// Nodes nested deeper than this are refused: real device trees stay well
 /// below ten levels, and a hostile one must not exhaust the stack (the tree
-/// is written out, and freed, recursively).
+/// is written out recursively).
 const MAX_NODE_DEPTH: usize = 64;
+/// Nor are trees with more nodes or properties than this: real ones have
+/// hundreds. With these, a parsed tree takes at most about 30 MB, however
+/// the data is made.
+const MAX_NODES: usize = 100_000;
+const MAX_PROPS: usize = 1_000_000;
+/// Text fields of a FIT image (description, type, ...) are cut to this
+/// many bytes: they end up in the manifest.
+const MAX_TEXT: usize = 256;
+/// The .dts text is paid for from the memory budget in pieces of this size.
+const DTS_CHUNK: usize = 64 * 1024;
 
 pub struct FitImage {
     /// Node name under /images, e.g. "kernel@1".
@@ -30,37 +42,98 @@ pub struct FitImage {
     pub description: String,
 }
 
-/// A node of a device tree; property values are ranges of the blob.
+/// A node of a device tree. Nothing is copied: names and values are
+/// ranges of the blob, so a tree takes memory by its number of nodes and
+/// properties only, not by what they hold.
 struct Node {
-    name: String,
-    props: Vec<(String, usize, usize)>,
-    children: Vec<Node>,
+    /// Where its name is in the blob, and how long it is.
+    name: (usize, usize),
+    /// Its properties: `props[props.0..props.1]`.
+    props: (usize, usize),
+    /// Nodes are kept in the order of the blob: the node's descendants are
+    /// `nodes[index + 1..end]`.
+    end: usize,
 }
 
-impl Node {
-    fn prop<'a>(&self, data: &'a [u8], key: &str) -> Option<&'a [u8]> {
-        self.props
-            .iter()
-            .find(|(n, _, _)| n == key)
-            .map(|&(_, at, len)| &data[at..at + len])
+struct Prop {
+    /// Offset of the name in the strings block.
+    name: usize,
+    at: usize,
+    len: usize,
+}
+
+/// A parsed device tree: node 0 is the root.
+struct Fdt<'a> {
+    data: &'a [u8],
+    strings: &'a [u8],
+    nodes: Vec<Node>,
+    props: Vec<Prop>,
+    total: usize,
+}
+
+impl<'a> Fdt<'a> {
+    fn name(&self, n: usize) -> &'a [u8] {
+        let (at, len) = self.nodes[n].name;
+        &self.data[at..at + len]
     }
 
-    fn child(&self, name: &str) -> Option<&Node> {
-        self.children.iter().find(|c| c.name == name)
+    fn prop_name(&self, p: &Prop) -> &'a [u8] {
+        let s = &self.strings[p.name..];
+        &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]
+    }
+
+    fn props(&self, n: usize) -> &[Prop] {
+        let (a, b) = self.nodes[n].props;
+        &self.props[a..b]
+    }
+
+    fn prop(&self, n: usize, key: &str) -> Option<&'a [u8]> {
+        self.props(n)
+            .iter()
+            .find(|p| self.prop_name(p) == key.as_bytes())
+            .map(|p| &self.data[p.at..p.at + p.len])
+    }
+
+    fn children(&self, n: usize) -> impl Iterator<Item = usize> + '_ {
+        let end = self.nodes[n].end;
+        let mut next = n + 1;
+        std::iter::from_fn(move || {
+            (next < end).then(|| {
+                let c = next;
+                next = self.nodes[c].end;
+                c
+            })
+        })
+    }
+
+    fn child(&self, n: usize, name: &str) -> Option<usize> {
+        self.children(n).find(|&c| self.name(c) == name.as_bytes())
     }
 }
 
 fn be32(d: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(d.get(at..at + 4)?.try_into().ok()?))
+    Some(u32::from_be_bytes(
+        d.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
 }
 
 fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
-fn cstr(b: &[u8]) -> String {
-    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    String::from_utf8_lossy(&b[..end]).into_owned()
+/// Up to the first NUL.
+fn until_nul(b: &[u8]) -> &[u8] {
+    &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
+}
+
+/// A text property, cut to [`MAX_TEXT`] bytes.
+fn text(b: &[u8]) -> String {
+    let b = until_nul(b);
+    let mut s = String::from_utf8_lossy(&b[..b.len().min(MAX_TEXT)]).into_owned();
+    if b.len() > MAX_TEXT {
+        s.push_str("...");
+    }
+    s
 }
 
 /// A property value as a number (32 or 64 bit), e.g. load addresses.
@@ -72,97 +145,158 @@ fn number(v: &[u8]) -> Option<u64> {
     }
 }
 
-/// The device tree at the start of `data`: its root node and total size.
-fn parse(data: &[u8]) -> Result<(Node, usize), String> {
+/// Why a device tree could not be read; `limit` when it is too large for
+/// the limits above rather than damaged.
+#[derive(Debug)]
+pub struct Refused {
+    pub message: String,
+    pub limit: bool,
+}
+
+impl From<&str> for Refused {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl From<String> for Refused {
+    fn from(message: String) -> Self {
+        Refused {
+            message,
+            limit: false,
+        }
+    }
+}
+
+/// The device tree at the start of `data`.
+fn parse(data: &[u8]) -> Result<Fdt<'_>, Refused> {
     if be32(data, 0) != Some(MAGIC) {
         return Err("no device tree magic".into());
     }
-    let short = || "short header".to_string();
+    let short = || Refused::from("short header");
     let total = be32(data, 4).ok_or_else(short)? as usize;
     let off_struct = be32(data, 8).ok_or_else(short)? as usize;
     let off_strings = be32(data, 12).ok_or_else(short)? as usize;
+    let version = be32(data, 20).unwrap_or(0);
     // Read only what the header says the tree takes (all there is when the
     // data is cut short); property values are ranges of this.
     let data = &data[..total.min(data.len())];
     // the strings block's size is in the header since version 3
     let strings_end = be32(data, 32)
-        .filter(|_| be32(data, 20).is_some_and(|v| v >= 3))
+        .filter(|_| version >= 3)
         .and_then(|n| off_strings.checked_add(n as usize))
         .filter(|&end| end <= data.len())
         .unwrap_or(data.len());
     let strings = data
         .get(off_strings..strings_end)
         .ok_or("strings block out of range")?;
-    let past_end = || "structure runs past the end".to_string();
+    // and the structure block's since version 17: no token may lie past it
+    let struct_end = match be32(data, 36).filter(|_| version >= 17) {
+        Some(n) => off_struct
+            .checked_add(n as usize)
+            .filter(|&end| end <= data.len())
+            .ok_or("structure block out of range")?,
+        None => data.len(),
+    };
+    let st = &data[..struct_end];
+    let past_end = || Refused::from("structure runs past its end");
 
-    let mut stack: Vec<Node> = Vec::new();
-    let mut root = None;
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut props: Vec<Prop> = Vec::new();
+    // open nodes, innermost last
+    let mut open: Vec<usize> = Vec::new();
     let mut pos = off_struct;
     loop {
-        let token = be32(data, pos).ok_or_else(past_end)?;
+        let token = be32(st, pos).ok_or_else(past_end)?;
         pos += 4;
         match token {
             BEGIN_NODE => {
-                if stack.len() >= MAX_NODE_DEPTH {
-                    return Err(format!("nodes nested deeper than {MAX_NODE_DEPTH} levels"));
+                if open.len() >= MAX_NODE_DEPTH {
+                    return Err(format!("nodes nested deeper than {MAX_NODE_DEPTH} levels").into());
                 }
-                let name = cstr(data.get(pos..).ok_or_else(past_end)?);
-                pos = align4(pos + name.len() + 1);
-                stack.push(Node {
-                    name,
-                    props: Vec::new(),
-                    children: Vec::new(),
+                if nodes.len() >= MAX_NODES {
+                    return Err(Refused {
+                        message: format!("more than {MAX_NODES} nodes"),
+                        limit: true,
+                    });
+                }
+                if open.is_empty() && !nodes.is_empty() {
+                    return Err("more than one root node".into());
+                }
+                let name = until_nul(st.get(pos..).ok_or_else(past_end)?);
+                nodes.push(Node {
+                    name: (pos, name.len()),
+                    props: (props.len(), props.len()),
+                    end: 0,
                 });
+                open.push(nodes.len() - 1);
+                pos = align4(pos + name.len() + 1);
             }
             END_NODE => {
-                let node = stack.pop().ok_or("unbalanced nodes")?;
-                match stack.last_mut() {
-                    Some(parent) => parent.children.push(node),
-                    None => root = Some(node),
-                }
+                let n = open.pop().ok_or("unbalanced nodes")?;
+                nodes[n].end = nodes.len();
             }
             PROP => {
-                let len = be32(data, pos).ok_or_else(past_end)? as usize;
-                let name_off = be32(data, pos + 4).ok_or_else(past_end)? as usize;
+                let len = be32(st, pos).ok_or_else(past_end)? as usize;
+                let name = be32(st, pos + 4).ok_or_else(past_end)? as usize;
                 let at = pos + 8;
-                if at + len > data.len() {
-                    return Err("property runs past the end".into());
+                if at + len > st.len() {
+                    return Err("property runs past the end of the structure".into());
                 }
+                if name >= strings.len() {
+                    return Err("bad property name".into());
+                }
+                let &n = open.last().ok_or("property outside a node")?;
+                // properties come before subnodes, so a node's are in a row
+                if nodes.len() != n + 1 {
+                    return Err("property after a subnode".into());
+                }
+                if props.len() >= MAX_PROPS {
+                    return Err(Refused {
+                        message: format!("more than {MAX_PROPS} properties"),
+                        limit: true,
+                    });
+                }
+                props.push(Prop { name, at, len });
+                nodes[n].props.1 = props.len();
                 pos = align4(at + len);
-                let name = cstr(strings.get(name_off..).ok_or("bad property name")?);
-                stack
-                    .last_mut()
-                    .ok_or("property outside a node")?
-                    .props
-                    .push((name, at, len));
             }
             NOP => {}
             END => break,
-            t => return Err(format!("unknown structure token {t}")),
+            t => return Err(format!("unknown structure token {t}").into()),
         }
     }
-    Ok((root.ok_or("no root node")?, total))
+    if nodes.is_empty() || !open.is_empty() {
+        return Err("no complete root node".into());
+    }
+    Ok(Fdt {
+        data,
+        strings,
+        nodes,
+        props,
+        total,
+    })
 }
 
 /// The images of the FIT at the start of `data`; Err when it is not a FIT
 /// (a plain device tree has no /images node).
 pub fn images(data: &[u8]) -> Result<Vec<FitImage>, String> {
-    let (root, total) = parse(data)?;
-    let images = root
-        .child("images")
-        .filter(|n| !n.children.is_empty())
+    let fdt = parse(data).map_err(|r| r.message)?;
+    let images = fdt
+        .child(0, "images")
+        .filter(|&n| fdt.children(n).next().is_some())
         .ok_or("a device tree, not a FIT image (no /images)")?;
     let mut out = Vec::new();
-    for node in &images.children {
-        let get = |key: &str| node.prop(data, key);
-        let text = |key: &str| get(key).map(cstr).unwrap_or_default();
-        let (offset, len) = match node.props.iter().find(|(n, _, _)| n == "data") {
-            Some(&(_, at, len)) => (at as u64, len as u64),
+    for node in fdt.children(images) {
+        let get = |key: &str| fdt.prop(node, key);
+        let field = |key: &str| get(key).map(text).unwrap_or_default();
+        let (offset, len) = match fdt.props(node).iter().find(|p| fdt.prop_name(p) == b"data") {
+            Some(p) => (p.at as u64, p.len as u64),
             None => {
                 // external data, after the tree or at an absolute position
                 let size = get("data-size").and_then(number);
                 let start = match get("data-offset").and_then(number) {
-                    Some(o) => (align4(total) as u64).checked_add(o),
+                    Some(o) => (align4(fdt.total) as u64).checked_add(o),
                     None => get("data-position").and_then(number),
                 };
                 match (start, size) {
@@ -176,14 +310,14 @@ pub fn images(data: &[u8]) -> Result<Vec<FitImage>, String> {
             Some(end) if end <= data.len() as u64 => {}
             _ => continue,
         }
-        let name = &node.name;
+        let name = text(fdt.name(node));
         let mut description = format!("FIT image \"{name}\"");
-        let desc = text("description");
+        let desc = field("description");
         if !desc.is_empty() {
             description.push_str(&format!(": {desc}"));
         }
         for key in ["type", "arch", "os", "compression"] {
-            let v = text(key);
+            let v = field(key);
             if !v.is_empty() {
                 description.push_str(&format!("; {key} {v}"));
             }
@@ -194,11 +328,11 @@ pub fn images(data: &[u8]) -> Result<Vec<FitImage>, String> {
             }
         }
         out.push(FitImage {
-            name: name.clone(),
+            name,
             offset,
             len,
-            compression: text("compression"),
-            kind: text("type"),
+            compression: field("compression"),
+            kind: field("type"),
             description,
         });
     }
@@ -219,80 +353,163 @@ pub fn extent(data: &[u8]) -> Option<u64> {
     )
 }
 
+/// Device tree source text, and why it was cut short if it was.
+pub struct Dts {
+    pub text: String,
+    pub cut: Option<String>,
+}
+
+/// Text written as it is paid for: `take` is asked for each piece of
+/// [`DTS_CHUNK`] bytes, and no more than `max` bytes are written. When it
+/// says no, writing stops with fmt::Error and `cut` says why.
+struct Paid<T> {
+    text: String,
+    paid: usize,
+    max: usize,
+    take: T,
+    cut: Option<String>,
+}
+
+impl<T: FnMut(u64) -> Result<(), String>> Write for Paid<T> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let need = self.text.len() + s.len();
+        if need > self.max {
+            self.cut = Some(format!(
+                "the text would be larger than --unpack-max-mib ({} MiB)",
+                self.max >> 20
+            ));
+            return Err(fmt::Error);
+        }
+        while need > self.paid {
+            if let Err(why) = (self.take)(DTS_CHUNK as u64) {
+                self.cut = Some(why);
+                return Err(fmt::Error);
+            }
+            self.paid += DTS_CHUNK;
+        }
+        self.text.push_str(s);
+        Ok(())
+    }
+}
+
 /// The device tree at the start of `data` as source text, in the form of
 /// `dtc -I dtb -O dts`: strings as strings, whole 32-bit words as cells,
-/// anything else as bytes. Phandle references are shown as numbers.
-pub fn to_dts(data: &[u8]) -> Result<String, String> {
-    let (root, _) = parse(data)?;
-    let mut out = String::from("/dts-v1/;\n");
+/// anything else as bytes. Phandle references are shown as numbers. The
+/// text is paid for with `take` as it is written, and at most `max` bytes
+/// long; text cut short by either ends with a comment saying so.
+pub fn to_dts(
+    data: &[u8],
+    take: impl FnMut(u64) -> Result<(), String>,
+    max: usize,
+) -> Result<Dts, Refused> {
+    let fdt = parse(data)?;
+    let mut out = Paid {
+        text: String::new(),
+        paid: 0,
+        max,
+        take,
+        cut: None,
+    };
+    let _ = write_dts(&mut out, &fdt);
+    let mut text = out.text;
+    if let Some(why) = &out.cut {
+        text.push_str(&format!("\n/* cut here: {why} */\n"));
+    }
+    Ok(Dts { text, cut: out.cut })
+}
+
+fn write_dts(out: &mut impl Write, fdt: &Fdt) -> fmt::Result {
+    out.write_str("/dts-v1/;\n")?;
     // memory reservations: pairs of address and size, ended by zeros
-    if let Some(mut at) = be32(data, 16).map(|o| o as usize) {
-        out.push('\n');
-        while let (Some(a), Some(b)) = (data.get(at..at + 8), data.get(at + 8..at + 16)) {
+    if let Some(mut at) = be32(fdt.data, 16).map(|o| o as usize) {
+        out.write_str("\n")?;
+        while let (Some(a), Some(b)) = (fdt.data.get(at..at + 8), fdt.data.get(at + 8..at + 16)) {
             let (addr, size) = (number(a).unwrap_or(0), number(b).unwrap_or(0));
             if addr == 0 && size == 0 {
                 break;
             }
-            out.push_str(&format!("/memreserve/ {addr:#x} {size:#x};\n"));
+            writeln!(out, "/memreserve/ {addr:#x} {size:#x};")?;
             at += 16;
         }
     }
-    write_node(&mut out, data, &root, 0);
-    Ok(out)
+    write_node(out, fdt, 0, 0)
 }
 
-fn write_node(out: &mut String, data: &[u8], node: &Node, depth: usize) {
-    let indent = "\t".repeat(depth);
-    let name = if depth == 0 { "/" } else { node.name.as_str() };
-    out.push_str(&format!("{indent}{name} {{\n"));
-    for (key, at, len) in &node.props {
-        let value = &data[*at..at + len];
-        out.push_str(&format!("{indent}\t{key}"));
+fn write_node(out: &mut impl Write, fdt: &Fdt, n: usize, depth: usize) -> fmt::Result {
+    let indent = || "\t".repeat(depth);
+    if depth == 0 {
+        out.write_str("/ {\n")?;
+    } else {
+        writeln!(
+            out,
+            "{}{} {{",
+            indent(),
+            String::from_utf8_lossy(fdt.name(n))
+        )?;
+    }
+    let props = fdt.props(n);
+    for p in props {
+        let value = &fdt.data[p.at..p.at + p.len];
+        write!(
+            out,
+            "{}\t{}",
+            indent(),
+            String::from_utf8_lossy(fdt.prop_name(p))
+        )?;
         if !value.is_empty() {
-            out.push_str(" = ");
-            out.push_str(&format_value(value));
+            out.write_str(" = ")?;
+            write_value(out, value)?;
         }
-        out.push_str(";\n");
+        out.write_str(";\n")?;
     }
-    for (i, child) in node.children.iter().enumerate() {
-        if i > 0 || !node.props.is_empty() {
-            out.push('\n');
+    for (i, child) in fdt.children(n).enumerate() {
+        if i > 0 || !props.is_empty() {
+            out.write_str("\n")?;
         }
-        write_node(out, data, child, depth + 1);
+        write_node(out, fdt, child, depth + 1)?;
     }
-    out.push_str(&format!("{indent}}};\n"));
+    writeln!(out, "{}}};", indent())
 }
 
-/// How dtc shows a property value.
-fn format_value(v: &[u8]) -> String {
+/// How dtc shows a property value, written straight to `out`.
+fn write_value(out: &mut impl Write, v: &[u8]) -> fmt::Result {
     // one or more NUL-terminated printable strings
     let strings = v.last() == Some(&0)
         && v[..v.len() - 1]
             .split(|&b| b == 0)
             .all(|s| !s.is_empty() && s.iter().all(|&b| (0x20..0x7f).contains(&b)));
     if strings {
-        return v[..v.len() - 1]
-            .split(|&b| b == 0)
-            .map(|s| {
-                let s = String::from_utf8_lossy(s)
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
-                format!("\"{s}\"")
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
+        for (i, s) in v[..v.len() - 1].split(|&b| b == 0).enumerate() {
+            out.write_str(if i == 0 { "\"" } else { ", \"" })?;
+            for &b in s {
+                match b {
+                    b'\\' => out.write_str("\\\\")?,
+                    b'"' => out.write_str("\\\"")?,
+                    b => out.write_char(b as char)?,
+                }
+            }
+            out.write_str("\"")?;
+        }
+        return Ok(());
     }
     if v.len().is_multiple_of(4) {
-        let cells: Vec<String> = v
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| format!("{:#x}", u32::from_be_bytes(*c)))
-            .collect();
-        return format!("<{}>", cells.join(" "));
+        out.write_str("<")?;
+        for (i, c) in v.as_chunks::<4>().0.iter().enumerate() {
+            if i > 0 {
+                out.write_str(" ")?;
+            }
+            write!(out, "{:#x}", u32::from_be_bytes(*c))?;
+        }
+        return out.write_str(">");
     }
-    let bytes: Vec<String> = v.iter().map(|b| format!("{b:02x}")).collect();
-    format!("[{}]", bytes.join(" "))
+    out.write_str("[")?;
+    for (i, b) in v.iter().enumerate() {
+        if i > 0 {
+            out.write_str(" ")?;
+        }
+        write!(out, "{b:02x}")?;
+    }
+    out.write_str("]")
 }
 
 #[cfg(test)]
@@ -402,7 +619,9 @@ pub mod tests {
     #[test]
     fn dts_text() {
         let fit = sample(b"KERNELDATA", b"RAMDISK");
-        let dts = to_dts(&fit).unwrap();
+        let dts = to_dts(&fit, free, 1 << 20).unwrap();
+        assert!(dts.cut.is_none());
+        let dts = dts.text;
         assert!(dts.starts_with("/dts-v1/;\n"), "{dts}");
         assert!(dts.contains("/ {\n\tdescription = \"test FIT\";"), "{dts}");
         assert!(dts.contains("\t\tkernel-1 {\n"), "{dts}");
@@ -412,10 +631,15 @@ pub mod tests {
             dts.contains("data = [4b 45 52 4e 45 4c 44 41 54 41];"),
             "{dts}"
         );
-        assert_eq!(format_value(b"a\0bc\0"), "\"a\", \"bc\"");
-        assert_eq!(format_value(&[0, 0, 0, 1, 0, 0, 0, 2]), "<0x1 0x2>");
-        assert_eq!(format_value(&[1, 2, 3]), "[01 02 03]");
-        assert_eq!(format_value(b"say \"hi\"\0"), "\"say \\\"hi\\\"\"");
+        let value = |v: &[u8]| {
+            let mut s = String::new();
+            write_value(&mut s, v).unwrap();
+            s
+        };
+        assert_eq!(value(b"a\0bc\0"), "\"a\", \"bc\"");
+        assert_eq!(value(&[0, 0, 0, 1, 0, 0, 0, 2]), "<0x1 0x2>");
+        assert_eq!(value(&[1, 2, 3]), "[01 02 03]");
+        assert_eq!(value(b"say \"hi\"\0"), "\"say \\\"hi\\\"\"");
     }
 
     #[test]
@@ -517,8 +741,186 @@ pub mod tests {
         dt.extend((st.len() as u32).to_be_bytes());
         dt.extend([0u8; 16]);
         dt.extend(&st);
-        let e = to_dts(&dt).err().unwrap();
-        assert!(e.contains("deeper"), "{e}");
+        let e = to_dts(&dt, free, 1 << 30).err().unwrap();
+        assert!(e.message.contains("deeper"), "{}", e.message);
         assert!(images(&dt).is_err());
+    }
+
+    fn free(_: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn pad(v: &mut Vec<u8>) {
+        while !v.len().is_multiple_of(4) {
+            v.push(0);
+        }
+    }
+
+    fn begin(st: &mut Vec<u8>, name: &[u8]) {
+        st.extend(BEGIN_NODE.to_be_bytes());
+        st.extend(name);
+        st.push(0);
+        pad(st);
+    }
+
+    fn prop(st: &mut Vec<u8>, name: u32, v: &[u8]) {
+        st.extend(PROP.to_be_bytes());
+        st.extend((v.len() as u32).to_be_bytes());
+        st.extend(name.to_be_bytes());
+        st.extend(v);
+        pad(st);
+    }
+
+    /// A version 17 device tree of structure block `st` (END is added)
+    /// and strings block `strings`.
+    fn blob(mut st: Vec<u8>, strings: &[u8]) -> Vec<u8> {
+        st.extend(END.to_be_bytes());
+        let off_struct = 40 + 16;
+        let off_strings = off_struct + st.len();
+        let total = off_strings + strings.len();
+        let mut dt = Vec::new();
+        for v in [
+            MAGIC,
+            total as u32,
+            off_struct as u32,
+            off_strings as u32,
+            40,
+            17,
+            16,
+            0,
+            strings.len() as u32,
+            st.len() as u32,
+        ] {
+            dt.extend(v.to_be_bytes());
+        }
+        dt.extend([0u8; 16]);
+        dt.extend(&st);
+        dt.extend(strings);
+        dt
+    }
+
+    #[test]
+    fn property_names_are_not_copied() {
+        // 2,000 properties all named by one 1 MiB string: 2 GiB when every
+        // property kept a copy of its name
+        let mut strings = vec![b'x'; 1 << 20];
+        strings.push(0);
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        for _ in 0..2000 {
+            prop(&mut st, 0, b"");
+        }
+        st.extend(END_NODE.to_be_bytes());
+        let dt = blob(st, &strings);
+        let fdt = parse(&dt).ok().unwrap();
+        assert_eq!(fdt.props.len(), 2000);
+        assert_eq!(fdt.prop_name(&fdt.props[0]).len(), 1 << 20);
+        // the text is long, but paid for and cut at the limit
+        let dts = to_dts(&dt, free, 4 << 20).unwrap();
+        assert!(dts.text.len() <= (4 << 20) + 200);
+        assert!(dts.cut.unwrap().contains("--unpack-max-mib"));
+    }
+
+    #[test]
+    fn too_many_nodes_or_properties_are_a_limit() {
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        for _ in 0..MAX_NODES {
+            begin(&mut st, b"n");
+            st.extend(END_NODE.to_be_bytes());
+        }
+        st.extend(END_NODE.to_be_bytes());
+        let r = parse(&blob(st, b"p\0")).err().unwrap();
+        assert!(r.limit && r.message.contains("nodes"), "{}", r.message);
+
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        for _ in 0..=MAX_PROPS {
+            prop(&mut st, 0, b"");
+        }
+        st.extend(END_NODE.to_be_bytes());
+        let r = parse(&blob(st, b"p\0")).err().unwrap();
+        assert!(r.limit && r.message.contains("properties"), "{}", r.message);
+    }
+
+    #[test]
+    fn the_structure_block_ends_where_the_header_says() {
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        prop(&mut st, 0, b"\0\0\0\x01");
+        st.extend(END_NODE.to_be_bytes());
+        let good = blob(st, b"p\0");
+        assert!(parse(&good).is_ok());
+        // size_dt_struct one word short: END lies outside the block
+        let mut short = good.clone();
+        let n = u32::from_be_bytes(short[36..40].try_into().unwrap());
+        short[36..40].copy_from_slice(&(n - 4).to_be_bytes());
+        assert!(parse(&short).is_err());
+        // a block said to reach past the tree
+        let mut long = good.clone();
+        long[36..40].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(
+            parse(&long).err().unwrap().message,
+            "structure block out of range"
+        );
+    }
+
+    #[test]
+    fn dts_is_paid_for_and_cut_when_the_budget_ends() {
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        prop(&mut st, 0, &[1u8; 300_001]);
+        st.extend(END_NODE.to_be_bytes());
+        let dt = blob(st, b"blob\0");
+        let mut paid = 0;
+        let dts = to_dts(
+            &dt,
+            |n| {
+                paid += n;
+                Ok(())
+            },
+            1 << 30,
+        )
+        .unwrap();
+        // 3 characters a byte, paid in whole pieces
+        assert!(dts.cut.is_none());
+        assert!(paid as usize >= dts.text.len() && dts.text.len() > 900_000);
+        assert!((paid as usize) < dts.text.len() + DTS_CHUNK);
+        let mut left = 2 * DTS_CHUNK as u64;
+        let dts = to_dts(
+            &dt,
+            |n| {
+                left = left.checked_sub(n).ok_or("used up")?;
+                Ok(())
+            },
+            1 << 30,
+        )
+        .unwrap();
+        assert_eq!(dts.cut.as_deref(), Some("used up"));
+        assert!(dts.text.len() <= 2 * DTS_CHUNK + 100);
+        assert!(dts.text.ends_with("/* cut here: used up */\n"));
+    }
+
+    #[test]
+    fn long_fit_texts_are_cut() {
+        let long = vec![b'd'; 10_000];
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        begin(&mut st, b"images");
+        begin(&mut st, b"k");
+        prop(&mut st, 0, &[long.as_slice(), b"\0"].concat());
+        prop(&mut st, 12, b"KERNEL");
+        st.extend(END_NODE.to_be_bytes());
+        st.extend(END_NODE.to_be_bytes());
+        st.extend(END_NODE.to_be_bytes());
+        let fit = blob(st, b"description\0data\0");
+        let imgs = images(&fit).unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert!(
+            imgs[0].description.len() < MAX_TEXT + 50,
+            "{}",
+            imgs[0].description.len()
+        );
+        assert!(imgs[0].description.ends_with("..."));
     }
 }

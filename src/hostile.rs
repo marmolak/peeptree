@@ -141,7 +141,7 @@ fn fit() {
             }
         }
         let _ = fit::extent(d);
-        let _ = fit::to_dts(d);
+        let _ = fit::to_dts(d, free, 1 << 30);
     });
 }
 

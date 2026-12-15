@@ -207,9 +207,11 @@ ax53.bin.unpacked/
     into, and this is reported as a limit. A SquashFS image pays for all
     its files and directories, by the count in its header, before it is
     opened, as the library that reads it holds them all at once.
-  - Not counted: the `.dts` text of device trees. Peak memory is thus about
-    `--unpack-mem-mib` + `--unpack-max-mib` + the decoders, plus the list of
-    files.
+  - The `.dts` text of device trees is paid for as it is written, like
+    decompressed data, and is at most `--unpack-max-mib`; text cut short by
+    either ends with a comment saying so, and the limit is reported.
+  - Peak memory is thus about `--unpack-mem-mib` + `--unpack-max-mib` + the
+    decoders, plus the list of files.
 - binwalk sizes a part it cannot measure up to the next part it trusts; parts
   of low confidence (such as AES or CRC tables) say so in their description.
 - SquashFS images are opened with [backhand](https://github.com/wcampbell0x2a/backhand)
@@ -248,6 +250,11 @@ ax53.bin.unpacked/
   text next to them, `NAME.dts`, in the form of `dtc -I dtb -O dts`: board
   model and `compatible`, memory, flash controllers and partitions,
   peripherals. Phandle references are shown as numbers.
+- Device trees and FITs are read without copying names or values, and only
+  within the structure block the header gives. A tree with more than 100,000
+  nodes or 1,000,000 properties is not read (real ones have hundreds), and
+  this counts as a limit. Text fields of FIT images in the manifest are cut
+  to 256 bytes.
 - For all of these:
   - Files have the owner, permissions and modification time the image
     records (in the view without write and execute bits; the full mode is in
