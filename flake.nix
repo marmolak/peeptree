@@ -168,8 +168,10 @@
         let t = toolsFor system;
         in {
           default = t.pkgs.mkShell {
-            packages = [ (t.rust "default") t.zig t.cargo-zigbuild ];
+            # dtc: the device tree tests check peeptree's text against it
+            packages = [ (t.rust "default") t.zig t.cargo-zigbuild t.pkgs.dtc ];
             MACOSX_DEPLOYMENT_TARGET = macosDeploymentTarget;
+            PEEPTREE_REQUIRE_DTC = "1";
           };
         });
     };

@@ -215,7 +215,8 @@ ax53.bin.unpacked/
     result binwalk finds, before binwalk keeps it (binwalk stops when the
     budget runs out, and the rest of the data is one part not looked into,
     reported as a limit), the nodes and properties of a device tree as they
-    are read, and the records of a FIT's images. A part made of a result
+    are read, and the records of a FIT's images (by the exact length of
+    their texts, before they are made). A part made of a result
     takes over what the result was paid. (binwalk is vendored with this one
     change, see `vendor/binwalk/PEEPTREE.md`.)
   - Peak memory is thus about `--unpack-mem-mib` + `--unpack-max-mib` + the
@@ -251,7 +252,8 @@ ax53.bin.unpacked/
 - U-Boot FIT images (a device tree holding the kernel, device trees and
   ramdisks, common in ARM firmware) show each of their images as a part
   named after its node, `kernel@1.lzma` or `fdt@board.dtb`, with its type,
-  architecture, compression and load address in the description. Compressed
+  architecture, compression and load address in the description (bytes of
+  these texts that are not UTF-8 are written `\xNN`, a backslash `\\`). Compressed
   images are decompressed (gzip, LZMA, bzip2), uncompressed ones scanned,
   like any other part; image data inside the tree and after it
   (`data-offset`, `data-position`) are both found. Data that is one FIT and
@@ -262,8 +264,9 @@ ax53.bin.unpacked/
   model and `compatible`, memory, flash controllers and partitions,
   peripherals. Phandle references are shown as numbers.
 - Device trees and FITs are read without copying names or values, checked
-  against the format's layout (blocks within the tree, aligned, not
-  overlapping, the memory reservation map terminated) and limited to
+  against the format's header and layout (versions 16 and 17, and later
+  ones that say they are readable as 17; blocks within the tree, aligned,
+  not overlapping, the memory reservation map terminated) and limited to
   100,000 nodes and 1,000,000 properties; a FIT is read once per part. The
   `.dts` text is always valid DTS: names it cannot hold (bad characters,
   duplicates) are written as `peeptree-name-N` after a comment with the
@@ -465,7 +468,7 @@ repository (libgit2 does not support it, Nix 2.36 included). Refer to the flake
 as a plain directory with `path:$PWD` instead of `.`:
 
 ```sh
-nix develop "path:$PWD"                              # shell for cargo test, cross/build-macos.sh, cross/release.sh
+nix develop "path:$PWD"                              # shell for cargo test (with dtc), cross/build-macos.sh, cross/release.sh
 nix build "path:$PWD#peeptree-aarch64-darwin"        # result/bin/peeptree (macOS arm64)
 nix build "path:$PWD#peeptree-x86_64-linux-musl"     # static Linux x86_64 (also the default package)
 nix build "path:$PWD#peeptree-aarch64-linux-musl"    # static Linux arm64

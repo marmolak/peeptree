@@ -246,9 +246,16 @@ pub fn parts(
         decode::Method::for_signature(name).is_some()
             || matches!(name, "squashfs" | "cpio" | "tarball" | "ubi")
     };
-    let is_fit = |p: &Part| matches!(&p.fit, Some(Ok(_)));
+    // (a FIT not read for a limit is shown, with the limit: it is not
+    // known to be a plain device tree, and the limit must be reported)
+    let shown = |p: &Part| {
+        matches!(
+            &p.fit,
+            Some(Ok(_)) | Some(Err(fit::Refused { limit: true, .. }))
+        )
+    };
     if stopped.is_none()
-        && (parts.is_empty() || (whole && !opens(&parts[0].name) && !is_fit(&parts[0])))
+        && (parts.is_empty() || (whole && !opens(&parts[0].name) && !shown(&parts[0])))
     {
         return Scanned {
             parts: Vec::new(),

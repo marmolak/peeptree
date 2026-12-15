@@ -34,8 +34,17 @@ const DTS_CHUNK: usize = 64 * 1024;
 /// characters): a name is looked for up to its NUL, and a tree must not be
 /// able to make that a long search.
 const MAX_PROP_NAME: usize = 256;
-/// Memory a FIT image record takes besides its texts.
-const IMAGE_COST: u64 = 128;
+/// Memory a FIT image record takes besides its texts: the record, twice
+/// (the list of them grows by doubling).
+const IMAGE_COST: u64 = 2 * std::mem::size_of::<FitImage>() as u64;
+/// The text and number properties of an image that its description holds.
+const FIELDS: [&str; 5] = ["description", "type", "arch", "os", "compression"];
+const NUMBERS: [&str; 2] = ["load", "entry"];
+
+/// Length of `{v:#x}`.
+fn hex_len(v: u64) -> usize {
+    2 + (64 - (v | 1).leading_zeros() as usize).div_ceil(4)
+}
 
 pub struct FitImage {
     /// Node name under /images, e.g. "kernel@1".
@@ -140,14 +149,79 @@ fn until_nul(b: &[u8]) -> &[u8] {
     &b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())]
 }
 
-/// A text property, cut to [`MAX_TEXT`] bytes.
+/// A text property as it is kept: up to its NUL, with bytes that are not
+/// UTF-8 written as `\xNN` and `\` as `\\` (so nothing is lost and nothing
+/// is ambiguous), and at most [`MAX_TEXT`] bytes long; a text cut short ends
+/// with "...". [`text_len`] tells its length before it is made.
 fn text(b: &[u8]) -> String {
-    let b = until_nul(b);
-    let mut s = String::from_utf8_lossy(&b[..b.len().min(MAX_TEXT)]).into_owned();
-    if b.len() > MAX_TEXT {
-        s.push_str("...");
-    }
+    let mut s = String::with_capacity(text_len(b));
+    render(b, &mut |p| s.push_str(p));
     s
+}
+
+fn text_len(b: &[u8]) -> usize {
+    render(b, &mut |_| {})
+}
+
+const CUT: &str = "...";
+
+/// Passes the pieces of the kept form of `b` to `out`; returns its length.
+fn render(b: &[u8], out: &mut dyn FnMut(&str)) -> usize {
+    let b = until_nul(b);
+    let mut all = 0;
+    pieces(b, &mut |p| {
+        all += p.len();
+        all <= MAX_TEXT
+    });
+    let room = if all <= MAX_TEXT {
+        MAX_TEXT
+    } else {
+        MAX_TEXT - CUT.len()
+    };
+    let mut len = 0;
+    pieces(b, &mut |p| {
+        if len + p.len() > room {
+            return false;
+        }
+        len += p.len();
+        out(p);
+        true
+    });
+    if all > MAX_TEXT {
+        out(CUT);
+        len += CUT.len();
+    }
+    len
+}
+
+/// The pieces (characters and escapes) of the kept form of `b`, until
+/// `f` says no more.
+fn pieces(b: &[u8], f: &mut dyn FnMut(&str) -> bool) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 4];
+    for chunk in b.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            let p = if c == '\\' {
+                "\\\\"
+            } else {
+                c.encode_utf8(&mut buf)
+            };
+            if !f(p) {
+                return;
+            }
+        }
+        for &x in chunk.invalid() {
+            let e = [
+                b'\\',
+                b'x',
+                HEX[usize::from(x >> 4)],
+                HEX[usize::from(x & 15)],
+            ];
+            if !f(std::str::from_utf8(&e).unwrap_or_default()) {
+                return;
+            }
+        }
+    }
 }
 
 /// A property value as a number (32 or 64 bit), e.g. load addresses.
@@ -202,15 +276,33 @@ fn room<T>(
     Ok(())
 }
 
-/// Size of the header of a version of the format: fields were added in
-/// versions 2 (boot_cpuid_phys), 3 (size_dt_strings) and 17
-/// (size_dt_struct).
+/// The newest version of the format peeptree reads (and dtc writes).
+const LAST_VERSION: u32 = 17;
+/// The oldest: before 16, node names were whole paths.
+const FIRST_VERSION: u32 = 16;
+
+/// Size of the header of a version of the format: version 17 added
+/// size_dt_struct.
 fn header_size(version: u32) -> usize {
-    match version {
-        17.. => 40,
-        3.. => 36,
-        2 => 32,
-        _ => 28,
+    if version >= 17 {
+        40
+    } else {
+        36
+    }
+}
+
+/// Whether a tree of `version`, readable by readers of `last_comp` and
+/// later, can be read as one of the versions peeptree knows: a later
+/// version must say it is still readable as one of them.
+fn check_version(version: u32, last_comp: u32) -> Result<(), Refused> {
+    if version < FIRST_VERSION {
+        Err(format!("version {version}: versions before {FIRST_VERSION} are not supported").into())
+    } else if last_comp > version {
+        Err(format!("version {version} says it is readable only as version {last_comp}").into())
+    } else if last_comp > LAST_VERSION {
+        Err(format!("version {version} is not readable as version {LAST_VERSION} (last compatible version {last_comp})").into())
+    } else {
+        Ok(())
     }
 }
 
@@ -246,6 +338,7 @@ fn read_tree<'a>(
     let off_strings = be32(data, 12).ok_or_else(short)? as usize;
     let off_rsvmap = be32(data, 16).ok_or_else(short)? as usize;
     let version = be32(data, 20).ok_or_else(short)?;
+    check_version(version, be32(data, 24).ok_or_else(short)?)?;
     let header = header_size(version);
     if total < header || data.len() < header {
         return Err("short header".into());
@@ -256,16 +349,12 @@ fn read_tree<'a>(
     if !off_rsvmap.is_multiple_of(8) || !off_struct.is_multiple_of(4) {
         return Err("a block is not aligned (reservation map to 8 bytes, structure to 4)".into());
     }
-    // The strings block's size is in the header since version 3: it must
-    // fit, never stretched to the end of the data (older versions have
-    // none, and their block ends with the tree).
-    let strings_end = match be32(data, 32).filter(|_| version >= 3) {
-        Some(n) => off_strings
-            .checked_add(n as usize)
-            .filter(|&end| end <= data.len())
-            .ok_or("strings block out of range")?,
-        None => data.len(),
-    };
+    // The strings block's size is in the header: it must fit, never
+    // stretched to the end of the data.
+    let strings_end = be32(data, 32)
+        .and_then(|n| off_strings.checked_add(n as usize))
+        .filter(|&end| end <= data.len())
+        .ok_or("strings block out of range")?;
     let strings = data
         .get(off_strings..strings_end)
         .ok_or("strings block out of range")?;
@@ -436,7 +525,11 @@ pub fn images(
 ) -> Result<Fit, Refused> {
     let fdt = parse(data, take, give)?;
     let fit = fit_images(&fdt, data, take);
-    give(fdt.paid);
+    // given back once the tree is gone, not while another reader could
+    // take it with the tree still held
+    let paid = fdt.paid;
+    drop(fdt);
+    give(paid);
     fit
 }
 
@@ -452,7 +545,6 @@ fn fit_images(
     let mut out = Vec::new();
     for node in fdt.children(images) {
         let get = |key: &str| fdt.prop(node, key);
-        let field = |key: &str| get(key).map(text).unwrap_or_default();
         let (offset, len) = match fdt.props(node).iter().find(|p| fdt.prop_name(p) == b"data") {
             Some(p) => (p.at as u64, p.len as u64),
             None => {
@@ -473,37 +565,66 @@ fn fit_images(
             Some(end) if end <= data.len() as u64 => {}
             _ => continue,
         }
-        let name = text(fdt.name(node));
-        // the texts below take at most this much
-        let cost = IMAGE_COST + 9 * (MAX_TEXT as u64 + 16);
+        // Everything kept is paid for before it is made, by its exact
+        // length (each string is made with that capacity).
+        let texts = FIELDS.map(get);
+        let numbers = NUMBERS.map(|k| get(k).and_then(number));
+        let name_len = text_len(fdt.name(node));
+        let mut desc_len = "FIT image \"\"".len() + name_len;
+        for (i, v) in texts.iter().enumerate() {
+            let n = v.map_or(0, text_len);
+            if n > 0 {
+                desc_len += if i == 0 {
+                    ": ".len()
+                } else {
+                    "; ".len() + FIELDS[i].len() + 1
+                } + n;
+            }
+        }
+        for (i, v) in numbers.iter().enumerate() {
+            if let Some(v) = v {
+                desc_len += "; ".len() + NUMBERS[i].len() + 1 + hex_len(*v);
+            }
+        }
+        let field_len = |i: usize| texts[i].map_or(0, text_len);
+        let cost = IMAGE_COST + (name_len + desc_len + field_len(1) + field_len(4)) as u64;
         if let Err(why) = take(cost) {
             return Err(Refused {
                 message: format!("the images of the FIT: {why}"),
                 limit: true,
             });
         }
-        let mut description = format!("FIT image \"{name}\"");
-        let desc = field("description");
-        if !desc.is_empty() {
-            description.push_str(&format!(": {desc}"));
+        let name = text(fdt.name(node));
+        let mut description = String::with_capacity(desc_len);
+        description.push_str("FIT image \"");
+        description.push_str(&name);
+        description.push('"');
+        for (i, v) in texts.iter().enumerate() {
+            let Some(v) = v.filter(|v| text_len(v) > 0) else {
+                continue;
+            };
+            if i == 0 {
+                description.push_str(": ");
+            } else {
+                description.push_str("; ");
+                description.push_str(FIELDS[i]);
+                description.push(' ');
+            }
+            render(v, &mut |p| description.push_str(p));
         }
-        for key in ["type", "arch", "os", "compression"] {
-            let v = field(key);
-            if !v.is_empty() {
-                description.push_str(&format!("; {key} {v}"));
+        for (i, v) in numbers.iter().enumerate() {
+            if let Some(v) = v {
+                let _ = write!(description, "; {} {v:#x}", NUMBERS[i]);
             }
         }
-        for key in ["load", "entry"] {
-            if let Some(v) = get(key).and_then(number) {
-                description.push_str(&format!("; {key} {v:#x}"));
-            }
-        }
+        debug_assert_eq!(description.len(), desc_len);
+        let field = |i: usize| texts[i].map(text).unwrap_or_default();
         out.push(FitImage {
             name,
             offset,
             len,
-            compression: field("compression"),
-            kind: field("type"),
+            compression: field(4),
+            kind: field(1),
             description,
         });
     }
@@ -587,7 +708,9 @@ pub fn to_dts(
     };
     let _ = write_dts(&mut out, &mut ctx);
     let (renamed, cut) = (ctx.renamed, out.cut.or(ctx.cut));
-    give(fdt.paid);
+    let paid = fdt.paid;
+    drop(fdt);
+    give(paid);
     let mut text = out.text;
     if let Some(why) = &cut {
         text.push_str(&format!("\n/* cut here: {why} */\n"));
@@ -1219,10 +1342,15 @@ pub mod tests {
     }
 
     /// Our text, read back by the real dtc, gives the same tree (as dtc
-    /// shows it) as the blob we read. Skipped without dtc in PATH.
+    /// shows it) as the blob we read. Skipped without dtc in PATH, unless
+    /// PEEPTREE_REQUIRE_DTC is set (the nix dev shell sets it, and has dtc).
     #[test]
     fn dtc_reads_our_dts_back() {
         let Some(dtc) = dtc() else {
+            assert!(
+                std::env::var_os("PEEPTREE_REQUIRE_DTC").is_none(),
+                "dtc not in PATH, and PEEPTREE_REQUIRE_DTC is set"
+            );
             eprintln!("dtc not in PATH: skipped");
             return;
         };
@@ -1475,12 +1603,9 @@ pub mod tests {
                 },
                 &mut |n| back += n,
             )
-            .map_or(0, |f| f.images.len() as u64);
+            .map_or(0, |f| held(&f.images));
             // only the image records stay paid
-            assert_eq!(
-                paid - back,
-                kept * (IMAGE_COST + 9 * (MAX_TEXT as u64 + 16))
-            );
+            assert_eq!(paid - back, kept);
         }
     }
 
@@ -1545,5 +1670,119 @@ pub mod tests {
             imgs[0].description.len()
         );
         assert!(imgs[0].description.ends_with("..."));
+    }
+
+    /// What the image records hold: what must have been paid for them.
+    fn held(images: &[FitImage]) -> u64 {
+        images
+            .iter()
+            .map(|i| {
+                IMAGE_COST
+                    + (i.name.capacity()
+                        + i.kind.capacity()
+                        + i.compression.capacity()
+                        + i.description.capacity()) as u64
+            })
+            .sum()
+    }
+
+    /// A FIT of `n` images whose names and texts are `bytes` (and a
+    /// number to tell them apart), with load and entry addresses.
+    pub fn fit_of_texts(n: usize, bytes: &[u8]) -> Vec<u8> {
+        let strings = b"description\0type\0arch\0os\0compression\0data\0load\0entry\0";
+        let at = |k: &[u8]| strings.windows(k.len()).position(|w| w == k).unwrap() as u32;
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        begin(&mut st, b"images");
+        for i in 0..n {
+            begin(&mut st, &[bytes, format!("{i}").as_bytes()].concat());
+            for k in FIELDS {
+                prop(&mut st, at(k.as_bytes()), bytes);
+            }
+            prop(&mut st, at(b"data"), b"xxxx");
+            prop(&mut st, at(b"load"), &u32::MAX.to_be_bytes());
+            prop(&mut st, at(b"entry"), &1u64.to_be_bytes());
+            st.extend(END_NODE.to_be_bytes());
+        }
+        st.extend(END_NODE.to_be_bytes());
+        st.extend(END_NODE.to_be_bytes());
+        blob(st, strings)
+    }
+
+    #[test]
+    fn fit_texts_are_paid_for_as_they_are_kept() {
+        // Bytes that are not UTF-8 take 4 bytes each once escaped; texts
+        // of every kind, long and short, ASCII or not, cost what they hold.
+        let samples: [&[u8]; 6] = [
+            &[0xff; 300],
+            &[0xff; 50],
+            "žluťoučký kůň".as_bytes(),
+            &[b'a'; 1000],
+            b"back\\slash",
+            &[0xe2, 0x82],
+        ];
+        for bytes in samples {
+            let fit = fit_of_texts(100, bytes);
+            let (mut paid, mut back) = (0, 0);
+            let f = images(
+                &fit,
+                &mut |n| {
+                    paid += n;
+                    Ok(())
+                },
+                &mut |n| back += n,
+            )
+            .unwrap();
+            assert_eq!(f.images.len(), 100);
+            assert_eq!(paid - back, held(&f.images), "{bytes:?}");
+            for i in &f.images {
+                for t in [&i.name, &i.kind, &i.compression] {
+                    assert!(t.len() <= MAX_TEXT);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fit_texts_keep_every_byte_unambiguously() {
+        assert_eq!(text(b"ab\xff\\c\0rest"), "ab\\xff\\\\c");
+        assert_eq!(text(&[b'a', 0xff, 0xe2, 0x82]), "a\\xff\\xe2\\x82");
+        assert_eq!(text("kůň".as_bytes()), "kůň");
+        // cut on a whole piece, "..." included in the limit
+        let t = text(&[0xff; 100]);
+        assert!(t.len() <= MAX_TEXT && t.len() > MAX_TEXT - 4);
+        assert!(t.ends_with("\\xff..."));
+        assert_eq!(text(&[b'a'; MAX_TEXT]).len(), MAX_TEXT);
+        assert!(!text(&[b'a'; MAX_TEXT]).ends_with("..."));
+        assert_eq!(
+            text(&[b'a'; MAX_TEXT + 1]),
+            format!("{}...", "a".repeat(MAX_TEXT - 3))
+        );
+        for v in [0, 1, 15, 16, 255, 256, u32::MAX as u64, u64::MAX] {
+            assert_eq!(hex_len(v), format!("{v:#x}").len());
+        }
+    }
+
+    #[test]
+    fn versions_are_checked() {
+        let dt = small();
+        let check = |version: u32, last_comp: u32| {
+            let mut v = dt.clone();
+            set(&mut v, 20, version);
+            set(&mut v, 24, last_comp);
+            parse(&v, &mut free, &mut nothing)
+                .err()
+                .map(|r| r.message)
+                .unwrap_or_default()
+        };
+        assert_eq!(check(17, 16), "");
+        assert_eq!(check(16, 16), "");
+        assert_eq!(check(17, 17), "");
+        // a later version still readable as 17
+        assert_eq!(check(20, 17), "");
+        assert!(check(17, 100).contains("readable only as version 100"));
+        assert!(check(100, 100).contains("not readable as version 17"));
+        assert!(check(15, 2).contains("before 16"));
+        assert!(check(1, 1).contains("before 16"));
     }
 }

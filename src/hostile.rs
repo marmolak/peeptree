@@ -696,3 +696,23 @@ fn many_device_trees_do_not_use_up_the_budget() {
     // what stays is the parts and what is in them, not the parsed trees
     assert!(used < 4 << 20, "{used}");
 }
+
+#[test]
+fn a_fit_not_read_for_a_limit_is_reported() {
+    // A file that is one FIT (images inside it) and nothing else: whatever
+    // the budget, it is shown, or the limit that stopped it is; never
+    // silently nothing.
+    let fit = fit::tests::fit_of_texts(20, b"text");
+    let bw = binwalk::Binwalk::new();
+    let full = analyze(&bw, &fit, 0, &Budget::new(1 << 20, 1 << 30));
+    assert!(!full.is_empty());
+    let mut limited = 0;
+    for total in (0..8_000).step_by(16) {
+        let parts = analyze(&bw, &fit, 0, &Budget::new(1 << 20, total));
+        assert!(!parts.is_empty(), "budget {total}: nothing shown");
+        if parts.iter().any(|p| p.limit.is_some()) {
+            limited += 1;
+        }
+    }
+    assert!(limited > 0);
+}

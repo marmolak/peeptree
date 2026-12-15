@@ -17,10 +17,11 @@ checked against it (see Tests).
 |---|---|
 | magic (0) | `0xd00dfeed`, else not a device tree |
 | totalsize (4) | at least the header's size; only this much is read (less if the data ends first) |
-| version (20) | header size by version: 28 bytes, 32 from version 2, 36 from 3 (`size_dt_strings`), 40 from 17 (`size_dt_struct`) |
+| version (20) | at least 16 (before 16, node names were whole paths); the header is 36 bytes, 40 from version 17 (`size_dt_struct`) |
+| last_comp_version (24) | at most `version`, and at most 17: a later version is read as version 17 only when it says it is readable as one (`last_comp_version` 17 or less) |
 | off_mem_rsvmap (16) | a multiple of 8 |
 | off_dt_struct (8) | a multiple of 4 |
-| size_dt_strings (32), version 3 and later | the strings block must fit in the tree; never stretched to its end |
+| size_dt_strings (32) | the strings block must fit in the tree; never stretched to its end |
 | size_dt_struct (36), version 17 and later | the structure block must fit; no token may lie past it |
 
 ## Blocks
@@ -54,8 +55,19 @@ These count as limits, not errors, in the error report:
   is refused);
 - `.dts` text is paid for as it is written and is at most
   `--unpack-max-mib`; text cut short ends with a comment saying so;
-- the records of a FIT's images are paid for while they exist, and their
-  text fields are cut to 256 bytes.
+- the records of a FIT's images are paid for while they exist, by the
+  exact length of what they hold, before it is made;
+- the parsed tree's payment is given back only after the tree is dropped;
+- a FIT whose reading is stopped by a limit is shown as a part with that
+  limit, never left out (it is not known to be a plain device tree).
+
+## FIT image texts
+
+The name of an image and its `description`, `type`, `arch`, `os` and
+`compression` properties are kept as text up to their NUL: bytes that are
+not UTF-8 are written `\xNN` and a backslash `\\`, so no byte is lost and
+none is ambiguous. Each text is at most 256 bytes once written; a longer
+one is cut on a whole character or escape and ends with `...`.
 
 Nothing is copied while reading: names and values are ranges of the blob.
 
@@ -88,7 +100,14 @@ replaced.
 - `dtc_reads_our_dts_back` compiles a sample with the real dtc, writes it
   out with peeptree, compiles that again and compares both trees as dtc
   shows them; also for trees with names DTS cannot hold. It runs when `dtc`
-  is in `PATH` and is skipped otherwise.
+  is in `PATH` and is skipped otherwise, unless `PEEPTREE_REQUIRE_DTC` is
+  set: then a missing dtc fails it. The nix dev shell (`nix develop`) has
+  dtc and sets it.
+- `fit_texts_are_paid_for_as_they_are_kept` checks that what image records
+  hold is exactly what was paid, for texts that are not UTF-8, long, or
+  non-ASCII; `a_fit_not_read_for_a_limit_is_reported` (in
+  `src/hostile.rs`) that a FIT stopped by the memory limit is reported,
+  never dropped.
 - `dump_device_trees` (ignored) writes every device tree found in a
   firmware file with peeptree's text, to be checked against dtc the same
   way:
