@@ -230,25 +230,35 @@ impl Output {
     }
 
     /// Flush the written file to disk and give it its name. An existing
-    /// file of that name is never replaced: the name is added as a hard
-    /// link, or, on file systems without them (exFAT), by renaming after
-    /// checking that the name is free.
+    /// file of that name is never replaced: the name is given by a rename
+    /// that fails if the name exists, done by the system in one step
+    /// ([`rename_noreplace`]), or, where the file system cannot do that, as
+    /// a hard link. Where it can do neither, the output is left as
+    /// `NAME.partial` and the run fails, rather than risk replacing a file.
     fn commit(&self) -> Result<(), Box<dyn Error>> {
         let fail = |e: io::Error| format!("{}: {e}", self.path.display());
+        let exists = || format!("{}: already exists", self.path.display());
         File::open(&self.partial)
             .and_then(|f| f.sync_all())
             .map_err(fail)?;
-        match std::fs::hard_link(&self.partial, &self.path) {
-            Ok(()) => std::fs::remove_file(&self.partial).map_err(fail)?,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(format!("{}: already exists", self.path.display()).into())
-            }
-            Err(_) => {
-                if self.path.symlink_metadata().is_ok() {
-                    return Err(format!("{}: already exists", self.path.display()).into());
+        match rename_noreplace(&self.partial, &self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(exists().into()),
+            Err(e) if unsupported(&e) => match std::fs::hard_link(&self.partial, &self.path) {
+                Ok(()) => std::fs::remove_file(&self.partial).map_err(fail)?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(exists().into()),
+                Err(e) => {
+                    signals::keep(&self.partial);
+                    return Err(format!(
+                        "{}: cannot be given its name without the risk of replacing a \
+                         file of that name ({e}); it is complete in {}: rename it yourself",
+                        self.path.display(),
+                        self.partial.display()
+                    )
+                    .into());
                 }
-                std::fs::rename(&self.partial, &self.path).map_err(fail)?;
-            }
+            },
+            Err(e) => return Err(fail(e).into()),
         }
         // the new name on disk too (not every file system can sync a
         // directory: best effort)
@@ -259,6 +269,50 @@ impl Output {
         let _ = File::open(dir).and_then(|d| d.sync_all());
         Ok(())
     }
+}
+
+/// Rename `from` to `to` unless `to` exists, in one step: no other process
+/// can create `to` in between (renameat2 RENAME_NOREPLACE on Linux,
+/// renamex_np RENAME_EXCL on macOS).
+fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: both are NUL-terminated paths that outlive the call.
+    #[cfg(target_os = "linux")]
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let r = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Whether an error says the file system (or system) cannot do the
+/// operation at all, rather than that it failed.
+fn unsupported(e: &io::Error) -> bool {
+    // (ENOTSUP and EOPNOTSUPP are one number on Linux, two on macOS)
+    e.raw_os_error().is_some_and(|code| {
+        [
+            libc::EINVAL,
+            libc::ENOSYS,
+            libc::ENOTSUP,
+            libc::EOPNOTSUPP,
+            libc::EPERM,
+        ]
+        .contains(&code)
+    })
 }
 
 /// Deletes the temporary files when run() ends, however it ends.
@@ -997,6 +1051,14 @@ mod tests {
         std::fs::write(&other, b"someone else's").unwrap();
         assert!(out.commit().is_err());
         assert_eq!(std::fs::read(&other).unwrap(), b"someone else's");
+        // the rename itself refuses an existing name, in one step
+        let from = dir.join("from");
+        std::fs::write(&from, b"new").unwrap();
+        let e = rename_noreplace(&from, &path).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"rows\n");
+        rename_noreplace(&from, &dir.join("to")).unwrap();
+        assert!(!from.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

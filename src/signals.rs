@@ -19,6 +19,11 @@ pub fn remove_on_interrupt(path: PathBuf) {
     TEMP_FILES.lock().unwrap().push(path);
 }
 
+/// Do not delete `path` after all: it is an output to keep.
+pub fn keep(path: &std::path::Path) {
+    TEMP_FILES.lock().unwrap().retain(|p| p != path);
+}
+
 /// Delete the registered temporary files now.
 pub fn remove_temp_files() {
     for p in TEMP_FILES.lock().unwrap().drain(..) {

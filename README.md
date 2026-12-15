@@ -381,7 +381,11 @@ not complete. Peeptree goes on, but says so everywhere:
 - **Output files** (manifest, error report, index) are new files outside the
   source, readable by you only. Each is written as `NAME.partial` and gets
   its name only when the run is done and it is on disk (`fsync`), the
-  manifest last; an existing file is never replaced. A file under the name
+  manifest last, by a rename the system refuses if the name exists
+  (`renameat2` with `RENAME_NOREPLACE` on Linux, `renamex_np` with
+  `RENAME_EXCL` on macOS), or a hard link where the file system cannot do
+  that: an existing file is never replaced. Where it can do neither, the
+  output is kept as `NAME.partial` for you to rename and the run fails. A file under the name
   you gave is thus never half written, whatever ends the run; the index
   passes SQLite's `quick_check` first. A failed or interrupted run deletes
   its partial files; after `kill -9`, a crash or a power cut, `*.partial`
