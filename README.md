@@ -209,8 +209,9 @@ ax53.bin.unpacked/
     its files and directories, by the count in its header, before it is
     opened, as the library that reads it holds them all at once.
   - The `.dts` text of device trees is paid for as it is written, like
-    decompressed data, and is at most `--unpack-max-mib`; text cut short by
-    either ends with a comment saying so, and the limit is reported.
+    decompressed data (what a text does not use is given back when it is
+    done), and is at most `--unpack-max-mib`; text cut short by either ends
+    with a comment saying so, within the limit, and the limit is reported.
   - What is made only on the way is paid for too, while it exists: each
     result binwalk finds, before binwalk keeps it (binwalk stops when the
     budget runs out, and the rest of the data is one part not looked into,
@@ -256,10 +257,13 @@ ax53.bin.unpacked/
   these texts that are not UTF-8 are written `\xNN`, a backslash `\\`). Compressed
   images are decompressed (gzip, LZMA, bzip2), uncompressed ones scanned,
   like any other part; image data inside the tree and after it
-  (`data-offset`, `data-position`) are both found. Data that is one FIT and
-  nothing else (a UBI kernel volume, an `.itb` file) shows the images
-  directly, without a level for the FIT itself.
-- Plain device trees (found by binwalk, or images of a FIT) get their source
+  (`data-offset`, `data-position`) are both found. An image whose data
+  cannot be found (none, or inside the tree, or past the end) is an error:
+  listed with the reason in a `_not_shown.txt` note next to the images
+  shown, and in the error report. Data that is one FIT and nothing else (a
+  UBI kernel volume, an `.itb` file) shows the images directly, without a
+  level for the FIT itself, unless such a note needs one.
+- Plain device trees (found by binwalk, a `.dtb` file, or images of a FIT) get their source
   text next to them, `NAME.dts`, in the form of `dtc -I dtb -O dts`: board
   model and `compatible`, memory, flash controllers and partitions,
   peripherals. Phandle references are shown as numbers.

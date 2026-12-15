@@ -31,7 +31,7 @@ pub struct Part {
     pub label: Option<String>,
     /// For a device tree binwalk found: its images when it is a FIT, read
     /// once when the part was measured (None: not read yet).
-    pub fit: Option<Result<Vec<fit::FitImage>, fit::Refused>>,
+    pub fit: Option<Result<fit::Fit, fit::Refused>>,
 }
 
 /// What binwalk found in some data, and where it was stopped, and why,
@@ -239,21 +239,16 @@ pub fn parts(
         if let Ok(f) = &fit {
             p.len = p.len.max(f.extent().min(total - p.offset));
         }
-        p.fit = Some(fit.map(|f| f.images));
+        p.fit = Some(fit);
     }
     let whole = parts.len() == 1 && parts[0].offset == 0 && parts[0].len == total;
     let opens = |name: &str| {
         decode::Method::for_signature(name).is_some()
             || matches!(name, "squashfs" | "cpio" | "tarball" | "ubi")
     };
-    // (a FIT not read for a limit is shown, with the limit: it is not
-    // known to be a plain device tree, and the limit must be reported)
-    let shown = |p: &Part| {
-        matches!(
-            &p.fit,
-            Some(Ok(_)) | Some(Err(fit::Refused { limit: true, .. }))
-        )
-    };
+    // (a device tree is shown even when it is all the data: as a FIT, as
+    // its source text, or with why it could not be read)
+    let shown = |p: &Part| p.name == "dtb";
     if stopped.is_none()
         && (parts.is_empty() || (whole && !opens(&parts[0].name) && !shown(&parts[0])))
     {
@@ -376,6 +371,9 @@ pub struct PartTree {
     /// Why this part is the rest of the data, not looked into: the memory
     /// limit ran out before its parts could be shown.
     pub limit: Option<String>,
+    /// Images of a FIT that could not be found, and why: errors, shown in
+    /// a note next to the images that could.
+    pub not_shown: Vec<String>,
 }
 
 pub struct UbiTree {
@@ -572,17 +570,19 @@ fn analyze(bw: &binwalk::Binwalk, data: &[u8], depth: u32, budget: &Budget) -> V
     let Scanned { mut parts, stopped } =
         parts(bw, data, &mut |n| scratch.take(n), &mut |n| scratch.give(n));
     // Data that is one FIT and nothing else (a UBI kernel volume, a .itb
-    // file): its images are the parts, without a level for the FIT itself.
+    // file): its images are the parts, without a level for the FIT itself
+    // (unless images could not be found: the level holds the note saying
+    // which).
     let mut out = match parts.as_mut_slice() {
         [p] if p.name == "dtb"
             && p.offset == 0
             && p.len == data.len() as u64
-            && matches!(p.fit, Some(Ok(_))) =>
+            && matches!(&p.fit, Some(Ok(f)) if f.skipped.is_empty()) =>
         {
-            let Some(Ok(images)) = p.fit.take() else {
+            let Some(Ok(fit)) = p.fit.take() else {
                 unreachable!()
             };
-            paid_parts(bw, data, fit_parts(images), depth + 1, budget, &scratch)
+            paid_parts(bw, data, fit_parts(fit.images), depth + 1, budget, &scratch)
         }
         _ => paid_parts(bw, data, parts, depth, budget, &scratch),
     };
@@ -614,6 +614,7 @@ fn rest_part(data: &[u8], offset: u64, why: String) -> PartTree {
         ubi: None,
         sub: None,
         dts: None,
+        not_shown: Vec::new(),
         limit: Some(format!(
             "the parts from offset {offset} on are not shown: {why}"
         )),
@@ -660,21 +661,34 @@ fn part_tree(
     // A FIT shows its images (read when the part was measured, or now for
     // a device tree inside a FIT); an uncompressed one is scanned as is.
     let scratch = budget.scratch();
-    let fit_images = (part.name == "dtb").then(|| {
+    let fit = (part.name == "dtb").then(|| {
         part.fit.take().unwrap_or_else(|| {
-            fit::images(input, &mut |n| scratch.take(n), &mut |n| scratch.give(n)).map(|f| f.images)
+            fit::images(input, &mut |n| scratch.take(n), &mut |n| scratch.give(n))
         })
     });
     let mut limit = None;
-    let sub = match (part.name.as_str(), fit_images) {
-        ("dtb", Some(Ok(imgs))) if depth < MAX_DEPTH => Some(paid_parts(
-            bw,
-            input,
-            fit_parts(imgs),
-            depth + 1,
-            budget,
-            &scratch,
-        )),
+    let mut not_shown = Vec::new();
+    let sub = match (part.name.as_str(), fit) {
+        ("dtb", Some(Ok(fit))) if depth < MAX_DEPTH => {
+            // the images that could not be found are kept, as errors
+            match scratch.keep(fit.skipped_paid) {
+                Ok(()) => not_shown = fit.skipped,
+                Err(why) => {
+                    limit = Some(format!(
+                        "{} images of the FIT could not be found, and why is not kept: {why}",
+                        fit.skipped.len()
+                    ))
+                }
+            }
+            Some(paid_parts(
+                bw,
+                input,
+                fit_parts(fit.images),
+                depth + 1,
+                budget,
+                &scratch,
+            ))
+        }
         ("dtb", Some(Err(r))) if r.limit => {
             limit = Some(format!("not read as a FIT: {}", r.message));
             None
@@ -692,6 +706,7 @@ fn part_tree(
             &mut |n| scratch.take(n),
             &mut |n| scratch.give(n),
             |n| budget.take(n),
+            |n| budget.give(n),
             budget.per_stream as usize,
         )
     });
@@ -703,6 +718,7 @@ fn part_tree(
         sub,
         dts,
         limit,
+        not_shown,
     }
 }
 
@@ -1047,9 +1063,29 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
         if let Some(why) = pt.limit {
             problem(tree, stats, slice, None, true, why);
         }
-        if let Some(sub) = pt.sub.filter(|s| !s.is_empty()) {
+        let sub = pt.sub.unwrap_or_default();
+        if !sub.is_empty() || !pt.not_shown.is_empty() {
             let d = add_dir(tree, dir, slice);
             attach(tree, d, slice, sub, stats);
+            if !pt.not_shown.is_empty() {
+                let mut text = String::from("FIT images not shown, their data not found:\n");
+                for why in &pt.not_shown {
+                    text.push_str(why);
+                    text.push('\n');
+                }
+                for why in pt.not_shown {
+                    problem(tree, stats, d, None, false, format!("FIT {why}"));
+                }
+                let name = tree.free_name(d, NOT_SHOWN.as_bytes());
+                tree.add(
+                    d,
+                    name,
+                    Kind::Note {
+                        container: slice,
+                        text,
+                    },
+                );
+            }
         }
         match pt.dts {
             Some(Ok(dts)) => {

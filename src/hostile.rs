@@ -140,7 +140,7 @@ fn fit() {
                 assert!(i.offset.checked_add(i.len).unwrap() <= d.len() as u64);
             }
         }
-        let _ = fit::to_dts(d, &mut free, &mut |_| {}, free, 1 << 30);
+        let _ = fit::to_dts(d, &mut free, &mut |_| {}, free, |_| {}, 1 << 30);
     });
 }
 
@@ -715,4 +715,55 @@ fn a_fit_not_read_for_a_limit_is_reported() {
         }
     }
     assert!(limited > 0);
+}
+
+#[test]
+fn fit_images_not_found_are_errors_in_a_note() {
+    // A file that is a FIT whose image "bad" has no data: the FIT gets a
+    // level of its own, with image "good" and a note saying why "bad" is
+    // not shown; the error is reported (the run is not complete).
+    let fit = fit::tests::fit_with_bad_image(&[]);
+    let bw = binwalk::Binwalk::new();
+    let parts = analyze(&bw, &fit, 0, &Budget::new(1 << 20, 1 << 30));
+    // (and the bytes after the tree, which no image covers)
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0].part.name, "dtb");
+    assert_eq!(parts[0].not_shown.len(), 1);
+    let (mut tree, dir) = image_dir();
+    let mut stats = Stats::default();
+    attach(&mut tree, dir, ROOT, parts, &mut stats);
+    assert_eq!(stats.problems.len(), 1);
+    let p = &stats.problems[0];
+    assert!(!p.limit);
+    assert!(
+        p.message.contains("image \"bad\": no data"),
+        "{}",
+        p.message
+    );
+    let fit_dir = tree.child(dir, b"0x00000000.dtb.unpacked").unwrap();
+    assert!(tree.child(fit_dir, b"good.bin").is_some());
+    assert!(tree.child(fit_dir, NOT_SHOWN.as_bytes()).is_some());
+    // a FIT with all images found is still shown without that level
+    let good = fit::tests::fit_with_bad_image(&[
+        ("data-offset", &0u32.to_be_bytes()),
+        ("data-size", &64u32.to_be_bytes()),
+    ]);
+    let parts = analyze(&bw, &good, 0, &Budget::new(1 << 20, 1 << 30));
+    assert_eq!(parts.len(), 2);
+    assert!(parts
+        .iter()
+        .all(|p| p.part.label.is_some() && p.not_shown.is_empty()));
+}
+
+#[test]
+fn a_file_that_is_one_device_tree_gets_its_source() {
+    let dtb = fit::tests::blob_for_tests(
+        [&1u32.to_be_bytes()[..], &[0; 4], &2u32.to_be_bytes()].concat(),
+        b"",
+    );
+    let bw = binwalk::Binwalk::new();
+    let parts = analyze(&bw, &dtb, 0, &Budget::new(1 << 20, 1 << 30));
+    assert_eq!(parts.len(), 1);
+    let dts = parts[0].dts.as_ref().unwrap().as_ref().unwrap();
+    assert!(dts.text.contains("/ {"), "{}", dts.text);
 }

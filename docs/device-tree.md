@@ -38,8 +38,9 @@ checked against it (see Tests).
 - Tokens: `BEGIN_NODE` (name, NUL, padding to 4 bytes), `END_NODE`, `PROP`
   (length, name offset, value, padding), `NOP`, `END`. Any other token is
   refused.
-- One root node; nodes balanced; a property inside a node and before the
-  node's subnodes, as the specification requires.
+- One root node, with an empty name (it is `/`); nodes balanced; a
+  property inside a node and before the node's subnodes, as the
+  specification requires.
 - A property's value must lie inside the structure block.
 - A property name is an offset into the strings block; the name must end
   with a NUL inside the block, within 256 bytes (the specification allows
@@ -53,15 +54,34 @@ These count as limits, not errors, in the error report:
 - the memory the parsed tree takes is paid for from `--unpack-mem-mib` as
   it grows, and given back when the tree is no longer needed (also when it
   is refused);
-- `.dts` text is paid for as it is written and is at most
-  `--unpack-max-mib`; text cut short ends with a comment saying so;
+- `.dts` text is paid for as it is written, in pieces of 64 KiB that
+  become its capacity; what it does not use is given back when it is
+  done, so what stays paid is what it holds. It is at most
+  `--unpack-max-mib`, the comment that ends text cut short included (256
+  bytes are kept for it);
 - the records of a FIT's images are paid for while they exist, by the
   exact length of what they hold, before it is made;
 - the parsed tree's payment is given back only after the tree is dropped;
 - a FIT whose reading is stopped by a limit is shown as a part with that
   limit, never left out (it is not known to be a plain device tree).
 
-## FIT image texts
+## FIT images
+
+Each node under `/images` is an image. Its data is its `data` property,
+or external data: `data-size` bytes at `data-offset` (counted from the end
+of the tree, aligned to 4 bytes) or at `data-position` (counted from the
+start of the FIT). External data must lie after the tree, never in it, and
+within the data. An image whose data cannot be found (no data, a missing
+or malformed size or position, data inside the tree or past the end) is
+not shown; it is an error, not left out silently: the FIT gets a level of
+its own (also when it is all the data) with a `_not_shown.txt` note
+saying which images and why, each in the error report, and the run is not
+complete. The note's texts are paid for like the image records.
+
+A file, or a part, that is a plain device tree gets its source text, also
+when it is all the data.
+
+### Texts
 
 The name of an image and its `description`, `type`, `arch`, `os` and
 `compression` properties are kept as text up to their NUL: bytes that are
@@ -108,6 +128,13 @@ replaced.
   non-ASCII; `a_fit_not_read_for_a_limit_is_reported` (in
   `src/hostile.rs`) that a FIT stopped by the memory limit is reported,
   never dropped.
+- `images_whose_data_cannot_be_found_are_errors` has a case for each
+  reason an image is not shown; `fit_images_not_found_are_errors_in_a_note`
+  (in `src/hostile.rs`) checks the note and the error report.
+- `dts_is_paid_for_by_what_it_holds` and
+  `dts_is_cut_when_the_budget_or_the_limit_ends` check that what stays
+  paid for a `.dts` is its capacity, and that cut text stays within the
+  limit.
 - `dump_device_trees` (ignored) writes every device tree found in a
   firmware file with peeptree's text, to be checked against dtc the same
   way:

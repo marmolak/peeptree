@@ -412,6 +412,10 @@ fn read_tree<'a>(
                     return Err("more than one root node".into());
                 }
                 let name = until_nul(st.get(pos..).ok_or_else(past_end)?);
+                // the root is "/": its name in the blob is empty
+                if nodes.is_empty() && !name.is_empty() {
+                    return Err("the root node has a name".into());
+                }
                 room(&mut nodes, take, paid)?;
                 nodes.push(Node {
                     name: (pos, name.len()),
@@ -500,6 +504,11 @@ fn read_tree<'a>(
 pub struct Fit {
     pub images: Vec<FitImage>,
     pub total: u64,
+    /// Images whose data could not be found, each as `image "NAME": why`:
+    /// errors, so the result is not complete.
+    pub skipped: Vec<String>,
+    /// What `skipped` was paid (with the `take` given to [`images`]).
+    pub skipped_paid: u64,
 }
 
 impl Fit {
@@ -543,28 +552,31 @@ fn fit_images(
         .filter(|&n| fdt.children(n).next().is_some())
         .ok_or("a device tree, not a FIT image (no /images)")?;
     let mut out = Vec::new();
+    let (mut skipped, mut skipped_paid) = (Vec::new(), 0);
     for node in fdt.children(images) {
         let get = |key: &str| fdt.prop(node, key);
-        let (offset, len) = match fdt.props(node).iter().find(|p| fdt.prop_name(p) == b"data") {
-            Some(p) => (p.at as u64, p.len as u64),
-            None => {
-                // external data, after the tree or at an absolute position
-                let size = get("data-size").and_then(number);
-                let start = match get("data-offset").and_then(number) {
-                    Some(o) => (align4(fdt.total) as u64).checked_add(o),
-                    None => get("data-position").and_then(number),
-                };
-                match (start, size) {
-                    (Some(s), Some(n)) => (s, n),
-                    _ => continue,
+        let (offset, len) = match locate(fdt, node, data.len() as u64) {
+            Ok(range) => range,
+            Err(why) => {
+                // kept as an error, paid for like the records
+                let len = "image \"\": ".len() + text_len(fdt.name(node)) + why.len();
+                let cost = 2 * std::mem::size_of::<String>() as u64 + len as u64;
+                if let Err(e) = take(cost) {
+                    return Err(Refused {
+                        message: format!("the images of the FIT: {e}"),
+                        limit: true,
+                    });
                 }
+                skipped_paid += cost;
+                let mut m = String::with_capacity(len);
+                m.push_str("image \"");
+                render(fdt.name(node), &mut |p| m.push_str(p));
+                m.push_str("\": ");
+                m.push_str(&why);
+                skipped.push(m);
+                continue;
             }
         };
-        // the sizes come from the data: they may be anything
-        match offset.checked_add(len) {
-            Some(end) if end <= data.len() as u64 => {}
-            _ => continue,
-        }
         // Everything kept is paid for before it is made, by its exact
         // length (each string is made with that capacity).
         let texts = FIELDS.map(get);
@@ -631,7 +643,45 @@ fn fit_images(
     Ok(Fit {
         images: out,
         total: fdt.total as u64,
+        skipped,
+        skipped_paid,
     })
+}
+
+/// Where the data of image `node` is in `len` bytes of data: its `data`
+/// property, or external data at `data-offset` (from the end of the tree)
+/// or `data-position` (from the start of the FIT), `data-size` long. Why
+/// not, when it cannot be found there.
+fn locate(fdt: &Fdt, node: usize, len: u64) -> Result<(u64, u64), String> {
+    if let Some(p) = fdt.props(node).iter().find(|p| fdt.prop_name(p) == b"data") {
+        // (inside the structure block: checked when it was read)
+        return Ok((p.at as u64, p.len as u64));
+    }
+    let get = |key: &str| fdt.prop(node, key);
+    let tree_end = align4(fdt.total) as u64;
+    let start = match (get("data-offset"), get("data-position")) {
+        (None, None) => return Err("no data, data-offset or data-position".into()),
+        (Some(o), _) => number(o)
+            .ok_or("data-offset is not a 32 or 64-bit number")?
+            .checked_add(tree_end)
+            .ok_or("data-offset past the end of the address space")?,
+        (None, Some(p)) => number(p).ok_or("data-position is not a 32 or 64-bit number")?,
+    };
+    let size = get("data-size").ok_or("external data without data-size")?;
+    let size = number(size).ok_or("data-size is not a 32 or 64-bit number")?;
+    // external data lies after the tree, never in it
+    if start < tree_end {
+        return Err(format!(
+            "data at {start:#x} lies inside the device tree (which ends at {tree_end:#x})"
+        ));
+    }
+    // the sizes come from the data: they may be anything
+    match start.checked_add(size) {
+        Some(end) if end <= len => Ok((start, size)),
+        _ => Err(format!(
+            "data at {start:#x}, {size} bytes long, runs past the end of the data ({len} bytes)"
+        )),
+    }
 }
 
 /// Device tree source text, and why it was cut short if it was.
@@ -642,8 +692,14 @@ pub struct Dts {
     pub renamed: usize,
 }
 
+/// Room kept, paid and within the limit, for the comment that ends text
+/// cut short.
+const CUT_ROOM: usize = 256;
+
 /// Text written as it is paid for: `take` is asked for each piece of
-/// [`DTS_CHUNK`] bytes, and no more than `max` bytes are written. When it
+/// [`DTS_CHUNK`] bytes (less for the last one up to `max`), and the text
+/// gets exactly that capacity, so what it holds is what was paid. The
+/// text with [`CUT_ROOM`] after it stays within `max` bytes. When either
 /// says no, writing stops with fmt::Error and `cut` says why.
 struct Paid<T> {
     text: String,
@@ -655,7 +711,7 @@ struct Paid<T> {
 
 impl<T: FnMut(u64) -> Result<(), String>> Write for Paid<T> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let need = self.text.len() + s.len();
+        let need = self.text.len() + s.len() + CUT_ROOM;
         if need > self.max {
             self.cut = Some(format!(
                 "the text would be larger than --unpack-max-mib ({} MiB)",
@@ -663,15 +719,46 @@ impl<T: FnMut(u64) -> Result<(), String>> Write for Paid<T> {
             ));
             return Err(fmt::Error);
         }
-        while need > self.paid {
-            if let Err(why) = (self.take)(DTS_CHUNK as u64) {
-                self.cut = Some(why);
-                return Err(fmt::Error);
+        if need > self.paid {
+            while need > self.paid {
+                let n = DTS_CHUNK.min(self.max - self.paid);
+                if let Err(why) = (self.take)(n as u64) {
+                    self.cut = Some(why);
+                    return Err(fmt::Error);
+                }
+                self.paid += n;
             }
-            self.paid += DTS_CHUNK;
+            self.text.reserve_exact(self.paid - self.text.len());
         }
         self.text.push_str(s);
         Ok(())
+    }
+}
+
+impl<T> Paid<T> {
+    /// The text, ended with a comment saying why when it was cut short (in
+    /// the room kept for it), and as small as it is: what was paid beyond
+    /// its capacity is given back with `give`.
+    fn finish(self, cut: Option<&str>, mut give: impl FnMut(u64)) -> String {
+        let mut text = self.text;
+        if let Some(why) = cut {
+            let (open, close) = ("\n/* cut here: ", " */\n");
+            let mut room = CUT_ROOM - open.len() - close.len();
+            text.push_str(open);
+            for c in why.chars() {
+                // (nothing in it may end the comment)
+                let c = if c == '/' { '|' } else { c };
+                if c.len_utf8() > room {
+                    break;
+                }
+                room -= c.len_utf8();
+                text.push(c);
+            }
+            text.push_str(close);
+        }
+        text.shrink_to_fit();
+        give(self.paid.saturating_sub(text.capacity()) as u64);
+        text
     }
 }
 
@@ -679,15 +766,17 @@ impl<T: FnMut(u64) -> Result<(), String>> Write for Paid<T> {
 /// `dtc -I dtb -O dts`: strings as strings, whole 32-bit words as cells,
 /// anything else as bytes. Phandle references are shown as numbers. Names
 /// that DTS cannot hold are replaced (see [`write_name`]), so the text is
-/// always valid DTS. The text is paid for with `text` as it is written, and
-/// at most `max` bytes long; text cut short by either ends with a comment
-/// saying so. What reading the tree takes is paid for with `take` and given
-/// back with `give`.
+/// always valid DTS. The text is paid for with `text` as it is written,
+/// what it does not need is given back with `text_back` when it is done,
+/// and it is at most `max` bytes long; text cut short by either ends with
+/// a comment saying so. What reading the tree takes is paid for with
+/// `take` and given back with `give`.
 pub fn to_dts(
     data: &[u8],
     take: &mut dyn FnMut(u64) -> Result<(), String>,
     give: &mut dyn FnMut(u64),
     text: impl FnMut(u64) -> Result<(), String>,
+    text_back: impl FnMut(u64),
     max: usize,
 ) -> Result<Dts, Refused> {
     let fdt = parse(data, take, give)?;
@@ -707,14 +796,12 @@ pub fn to_dts(
         cut: None,
     };
     let _ = write_dts(&mut out, &mut ctx);
-    let (renamed, cut) = (ctx.renamed, out.cut.or(ctx.cut));
+    let renamed = ctx.renamed;
+    let cut = out.cut.take().or(ctx.cut);
     let paid = fdt.paid;
     drop(fdt);
     give(paid);
-    let mut text = out.text;
-    if let Some(why) = &cut {
-        text.push_str(&format!("\n/* cut here: {why} */\n"));
-    }
+    let text = out.finish(cut.as_deref(), text_back);
     Ok(Dts { text, cut, renamed })
 }
 
@@ -996,7 +1083,7 @@ pub mod tests {
     #[test]
     fn dts_text() {
         let fit = sample(b"KERNELDATA", b"RAMDISK");
-        let dts = to_dts(&fit, &mut free, &mut nothing, free, 1 << 20).unwrap();
+        let dts = to_dts(&fit, &mut free, &mut nothing, free, nothing, 1 << 20).unwrap();
         assert!(dts.cut.is_none());
         let dts = dts.text;
         assert!(dts.starts_with("/dts-v1/;\n"), "{dts}");
@@ -1082,10 +1169,126 @@ pub mod tests {
         fit.extend(&st);
         fit.extend(&strings);
         fit.extend([0u8; 64]);
-        assert!(images(&fit, &mut free, &mut nothing)
-            .unwrap()
-            .images
-            .is_empty());
+        let f = images(&fit, &mut free, &mut nothing).unwrap();
+        assert!(f.images.is_empty());
+        // not shown, and said so
+        assert_eq!(f.skipped.len(), 1);
+        assert!(
+            f.skipped[0].starts_with("image \"evil\": "),
+            "{}",
+            f.skipped[0]
+        );
+        assert!(
+            f.skipped[0].contains("runs past the end"),
+            "{}",
+            f.skipped[0]
+        );
+    }
+
+    /// A FIT with image "good" (data inside) and image "bad" with the
+    /// external data properties `bad` (name, big-endian value).
+    pub fn fit_with_bad_image(bad: &[(&str, &[u8])]) -> Vec<u8> {
+        let strings = b"data\0data-offset\0data-position\0data-size\0";
+        let at = |k: &str| {
+            let k = [k.as_bytes(), b"\0"].concat();
+            strings.windows(k.len()).position(|w| w == k).unwrap() as u32
+        };
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        begin(&mut st, b"images");
+        begin(&mut st, b"good");
+        prop(&mut st, at("data"), b"GOODDATA");
+        st.extend(END_NODE.to_be_bytes());
+        begin(&mut st, b"bad");
+        for (k, v) in bad {
+            prop(&mut st, at(k), v);
+        }
+        st.extend(END_NODE.to_be_bytes());
+        st.extend(END_NODE.to_be_bytes());
+        st.extend(END_NODE.to_be_bytes());
+        let mut fit = blob(st, strings);
+        fit.resize(fit.len().next_multiple_of(4) + 64, 0xAB);
+        fit
+    }
+
+    #[test]
+    fn images_whose_data_cannot_be_found_are_errors() {
+        let n = |v: u32| v.to_be_bytes();
+        type Props<'a> = &'a [(&'a str, &'a [u8])];
+        let cases: [(Props, &str); 8] = [
+            (&[], "no data, data-offset or data-position"),
+            (&[("data-offset", &n(0))], "without data-size"),
+            (&[("data-size", &n(4))], "no data, data-offset"),
+            (
+                &[("data-offset", b"xyz"), ("data-size", &n(4))],
+                "data-offset is not",
+            ),
+            (
+                &[("data-offset", &n(0)), ("data-size", b"xy")],
+                "data-size is not",
+            ),
+            (
+                &[("data-offset", &n(1 << 20)), ("data-size", &n(4))],
+                "runs past the end",
+            ),
+            // at 0x20: inside the header of the tree
+            (
+                &[("data-position", &n(0x20)), ("data-size", &n(4))],
+                "inside the device tree",
+            ),
+            (
+                &[
+                    ("data-position", &n(64)),
+                    ("data-size", &u64::MAX.to_be_bytes()),
+                ],
+                "inside the device tree",
+            ),
+        ];
+        for (bad, why) in cases {
+            let f = images(&fit_with_bad_image(bad), &mut free, &mut nothing).unwrap();
+            assert_eq!(f.images.len(), 1, "{why}");
+            assert_eq!(f.images[0].name, "good");
+            assert_eq!(f.skipped.len(), 1, "{why}");
+            assert!(f.skipped[0].starts_with("image \"bad\": "));
+            assert!(f.skipped[0].contains(why), "{why}: {}", f.skipped[0]);
+        }
+        // right after the tree, and at its position: found
+        let placed = fit_with_bad_image(&[("data-position", &n(0)), ("data-size", &n(64))]);
+        let tree_end = (align4(be32(&placed, 4).unwrap() as usize) as u32).to_be_bytes();
+        for bad in [
+            [("data-offset", &n(0)[..]), ("data-size", &n(64)[..])],
+            [("data-position", &tree_end[..]), ("data-size", &n(64)[..])],
+        ] {
+            let f = images(&fit_with_bad_image(&bad), &mut free, &mut nothing).unwrap();
+            assert_eq!((f.images.len(), f.skipped.len()), (2, 0), "{:?}", f.skipped);
+            assert_eq!(f.images[1].len, 64);
+        }
+        // what is kept of the errors is paid for, and given with the Fit
+        let (mut paid, mut back) = (0, 0);
+        let f = images(
+            &fit_with_bad_image(&[]),
+            &mut |x| {
+                paid += x;
+                Ok(())
+            },
+            &mut |x| back += x,
+        )
+        .unwrap();
+        assert_eq!(paid - back, held(&f.images) + f.skipped_paid);
+        let kept: usize = f
+            .skipped
+            .iter()
+            .map(|m| m.capacity() + 2 * std::mem::size_of::<String>())
+            .sum();
+        assert_eq!(f.skipped_paid as usize, kept);
+    }
+
+    #[test]
+    fn the_root_node_has_no_name() {
+        let mut st = Vec::new();
+        begin(&mut st, b"evil-root");
+        st.extend(END_NODE.to_be_bytes());
+        assert_eq!(refused(&blob(st, b"")), "the root node has a name");
     }
 
     #[test]
@@ -1120,7 +1323,7 @@ pub mod tests {
         dt.extend((st.len() as u32).to_be_bytes());
         dt.extend([0u8; 16]);
         dt.extend(&st);
-        let e = to_dts(&dt, &mut free, &mut nothing, free, 1 << 30)
+        let e = to_dts(&dt, &mut free, &mut nothing, free, nothing, 1 << 30)
             .err()
             .unwrap();
         assert!(e.message.contains("deeper"), "{}", e.message);
@@ -1249,7 +1452,7 @@ pub mod tests {
         st.extend(END_NODE.to_be_bytes());
         st.extend(END_NODE.to_be_bytes());
         let dt = blob(st, b"a=b;\0");
-        let dts = to_dts(&dt, &mut free, &mut nothing, free, 1 << 20).unwrap();
+        let dts = to_dts(&dt, &mut free, &mut nothing, free, nothing, 1 << 20).unwrap();
         // the property twice in the root, the node, its property, the
         // nameless node
         assert_eq!(dts.renamed, 5);
@@ -1272,7 +1475,7 @@ pub mod tests {
         // real names are written as they are
         let fit = sample(b"K", b"R");
         assert_eq!(
-            to_dts(&fit, &mut free, &mut nothing, free, 1 << 20)
+            to_dts(&fit, &mut free, &mut nothing, free, nothing, 1 << 20)
                 .unwrap()
                 .renamed,
             0
@@ -1291,7 +1494,7 @@ pub mod tests {
         st.extend(END_NODE.to_be_bytes());
         st.extend(END_NODE.to_be_bytes());
         let dt = blob(st, b"p\0");
-        let dts = to_dts(&dt, &mut free, &mut nothing, free, 1 << 20).unwrap();
+        let dts = to_dts(&dt, &mut free, &mut nothing, free, nothing, 1 << 20).unwrap();
         assert_eq!(dts.renamed, 2);
         assert!(dts.text.contains("\tp = <0x1>;\n"), "{}", dts.text);
         assert!(
@@ -1379,7 +1582,7 @@ pub mod tests {
 };
 "#;
         let blob = run_dtc(&dtc, "dts", "dtb", source.as_bytes()).unwrap();
-        let ours = to_dts(&blob, &mut free, &mut nothing, free, 1 << 20).unwrap();
+        let ours = to_dts(&blob, &mut free, &mut nothing, free, nothing, 1 << 20).unwrap();
         assert_eq!(ours.renamed, 0);
         let again = run_dtc(&dtc, "dts", "dtb", ours.text.as_bytes())
             .unwrap_or_else(|e| panic!("dtc refused our text: {e}\n{}", ours.text));
@@ -1387,7 +1590,7 @@ pub mod tests {
         assert_eq!(text(&again), text(&blob));
         // the FIT sample, and trees with names DTS cannot hold
         for blob in [sample(b"KERNEL", b"RAMDISK"), hostile_names()] {
-            let ours = to_dts(&blob, &mut free, &mut nothing, free, 1 << 20).unwrap();
+            let ours = to_dts(&blob, &mut free, &mut nothing, free, nothing, 1 << 20).unwrap();
             run_dtc(&dtc, "dts", "dtb", ours.text.as_bytes())
                 .unwrap_or_else(|e| panic!("dtc refused our text: {e}\n{}", ours.text));
         }
@@ -1562,7 +1765,7 @@ pub mod tests {
         let strings = u32::from_be_bytes(good[12..16].try_into().unwrap());
         set(&mut moved, 12, strings + 16);
         good = moved;
-        let dts = to_dts(&good, &mut free, &mut nothing, free, 1 << 20).unwrap();
+        let dts = to_dts(&good, &mut free, &mut nothing, free, nothing, 1 << 20).unwrap();
         assert!(
             dts.text.contains("/memreserve/ 0x10000000 0x4000;\n"),
             "{}",
@@ -1591,6 +1794,7 @@ pub mod tests {
                 },
                 &mut |n| back += n,
                 free,
+                nothing,
                 1 << 20,
             );
             assert_eq!(paid, back);
@@ -1609,44 +1813,64 @@ pub mod tests {
         }
     }
 
-    #[test]
-    fn dts_is_paid_for_and_cut_when_the_budget_ends() {
+    /// A tree with one property of `n` bytes.
+    fn one_prop(n: usize) -> Vec<u8> {
         let mut st = Vec::new();
         begin(&mut st, b"");
-        prop(&mut st, 0, &[1u8; 300_001]);
+        prop(&mut st, 0, &vec![1u8; n]);
         st.extend(END_NODE.to_be_bytes());
-        let dt = blob(st, b"blob\0");
-        let mut paid = 0;
+        blob(st, b"blob\0")
+    }
+
+    /// The text of `dt` written with `budget` bytes and at most `max`, and
+    /// what stayed paid for it.
+    fn dts_within(dt: &[u8], budget: u64, max: usize) -> (Dts, u64) {
+        let (mut left, mut back) = (budget, 0);
         let dts = to_dts(
-            &dt,
-            &mut free,
-            &mut nothing,
-            |n| {
-                paid += n;
-                Ok(())
-            },
-            1 << 30,
-        )
-        .unwrap();
-        // 3 characters a byte, paid in whole pieces
-        assert!(dts.cut.is_none());
-        assert!(paid as usize >= dts.text.len() && dts.text.len() > 900_000);
-        assert!((paid as usize) < dts.text.len() + DTS_CHUNK);
-        let mut left = 2 * DTS_CHUNK as u64;
-        let dts = to_dts(
-            &dt,
+            dt,
             &mut free,
             &mut nothing,
             |n| {
                 left = left.checked_sub(n).ok_or("used up")?;
                 Ok(())
             },
-            1 << 30,
+            |n| back += n,
+            max,
         )
         .unwrap();
+        (dts, budget - left - back)
+    }
+
+    #[test]
+    fn dts_is_paid_for_by_what_it_holds() {
+        // small and large texts, a piece or many: what stays paid is the
+        // text's capacity, its length (none is given back unpaid)
+        for n in [1, 1000, 20_000, 30_000, 100_000, 300_001] {
+            let (dts, kept) = dts_within(&one_prop(n), 1 << 30, 1 << 30);
+            assert!(dts.cut.is_none());
+            assert_eq!(kept as usize, dts.text.capacity(), "{n}");
+            assert_eq!(dts.text.capacity(), dts.text.len(), "{n}");
+        }
+    }
+
+    #[test]
+    fn dts_is_cut_when_the_budget_or_the_limit_ends() {
+        let dt = one_prop(300_001);
+        // the budget: 3 characters a byte, cut after two pieces
+        let (dts, kept) = dts_within(&dt, 2 * DTS_CHUNK as u64, 1 << 30);
         assert_eq!(dts.cut.as_deref(), Some("used up"));
-        assert!(dts.text.len() <= 2 * DTS_CHUNK + 100);
+        assert!(dts.text.len() <= 2 * DTS_CHUNK && dts.text.len() > DTS_CHUNK);
         assert!(dts.text.ends_with("/* cut here: used up */\n"));
+        assert_eq!(kept as usize, dts.text.capacity());
+        // the limit, with the comment within it
+        for max in [1000, 70_000, 200_000] {
+            let (dts, kept) = dts_within(&dt, 1 << 30, max);
+            assert!(dts.cut.unwrap().contains("--unpack-max-mib"));
+            assert!(dts.text.len() <= max, "{max}: {}", dts.text.len());
+            assert!(dts.text.len() > max - CUT_ROOM - 100, "{max}");
+            assert!(dts.text.ends_with(" */\n"));
+            assert_eq!(kept as usize, dts.text.capacity());
+        }
     }
 
     #[test]
