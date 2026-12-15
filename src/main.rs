@@ -107,6 +107,12 @@ struct Cli {
     /// Memory all data decompressed by --unpack may take together (MiB)
     #[arg(long, value_name = "MIB", default_value_t = 1024)]
     unpack_mem_mib: u64,
+    /// How many levels deep --unpack opens formats inside formats
+    /// (decompressed data, UBI volumes, FIT images); a part deeper that
+    /// would be opened is shown unopened and reported as a limit
+    #[arg(long, value_name = "N", default_value_t = unpack::MAX_DEPTH,
+          value_parser = clap::value_parser!(u32).range(0..=unpack::MAX_DEPTH_ALLOWED as i64))]
+    unpack_max_depth: u32,
     /// Print the extensions of each -t group and exit
     #[arg(long)]
     list_types: bool,
@@ -483,6 +489,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         let mut unpacker = unpack::Unpacker::new(
             cli.unpack_max_mib.saturating_mul(1 << 20),
             cli.unpack_mem_mib.saturating_mul(1 << 20),
+            cli.unpack_max_depth,
         );
         match &store {
             None => {

@@ -767,3 +767,174 @@ fn a_file_that_is_one_device_tree_gets_its_source() {
     let dts = parts[0].dts.as_ref().unwrap().as_ref().unwrap();
     assert!(dts.text.contains("/ {"), "{}", dts.text);
 }
+
+/// `data` gzipped `n` times.
+fn gzipped(mut data: Vec<u8>, n: usize) -> Vec<u8> {
+    use std::io::Write;
+    for _ in 0..n {
+        let mut z = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        z.write_all(&data).unwrap();
+        data = z.finish().unwrap();
+    }
+    data
+}
+
+#[test]
+fn formats_nested_too_deep_are_a_limit() {
+    // 10 gzip streams, one in the other: levels 0 to 7 are decompressed,
+    // the stream at level 8 is shown but not opened, and that is a limit
+    let data = gzipped(b"innermost ".repeat(100), 10);
+    let bw = binwalk::Binwalk::new();
+    let mut parts = analyze(&bw, &data, 0, &Budget::new(1 << 20, 1 << 30));
+    let mut level = 0;
+    loop {
+        assert_eq!(parts.len(), 1, "level {level}");
+        let pt = parts.pop().unwrap();
+        assert_eq!(pt.part.name, "gzip");
+        match pt.decoded {
+            Some(Ok(d)) => {
+                assert!(pt.limit.is_none());
+                parts = d.inner;
+                level += 1;
+            }
+            None => {
+                assert_eq!(level, MAX_DEPTH);
+                let why = pt.limit.unwrap();
+                assert!(why.contains("nested more than 8 levels"), "{why}");
+                assert!(pt
+                    .part
+                    .description
+                    .ends_with("(not opened: nested too deep)"));
+                // in the view: one limit in the error report
+                let (mut tree, dir) = image_dir();
+                let mut stats = Stats::default();
+                let deep = PartTree {
+                    decoded: None,
+                    limit: Some(why),
+                    ..pt
+                };
+                attach(&mut tree, dir, ROOT, vec![deep], &mut stats);
+                assert_eq!(stats.problems.len(), 1);
+                assert!(stats.problems[0].limit);
+                break;
+            }
+            Some(Err(_)) => panic!("level {level}: not decompressed"),
+        }
+    }
+}
+
+#[test]
+fn ubi_fit_and_fit_data_too_deep_are_a_limit() {
+    let budget = Budget::new(1 << 20, 1 << 30);
+    let bw = binwalk::Binwalk::new();
+    let part = |name: &str, data: &[u8]| Part {
+        offset: 0,
+        len: data.len() as u64,
+        name: name.into(),
+        description: String::new(),
+        label: None,
+        fit: None,
+    };
+    let fit = fit::tests::fit_with_bad_image(&[]);
+    let ubi = {
+        use ubi::tests::{block, layout};
+        let mut img = block(0x7FFF_EFFF, 0, 1, true, &layout(&[(0, "kernel")]));
+        img.extend(block(0, 0, 2, false, b"KERNEL"));
+        img
+    };
+    let gz = gzipped(b"data".to_vec(), 1);
+    for depth in [MAX_DEPTH - 1, MAX_DEPTH, MAX_DEPTH + 1] {
+        let deep = depth >= MAX_DEPTH;
+        // a FIT: its images, or a limit, and never a .dts as if it were a
+        // plain device tree
+        let pt = part_tree(&bw, &fit, part("dtb", &fit), depth, &budget);
+        assert_eq!(pt.sub.is_some(), !deep, "{depth}");
+        assert!(pt.dts.is_none(), "{depth}");
+        assert_eq!(pt.limit.is_some(), deep, "{depth}");
+        if deep {
+            let why = pt.limit.unwrap();
+            assert!(why.contains("its 2 images not shown"), "{why}");
+        }
+        let pt = part_tree(&bw, &ubi, part("ubi", &ubi), depth, &budget);
+        assert_eq!(
+            (pt.ubi.is_some(), pt.limit.is_some()),
+            (!deep, deep),
+            "{depth}"
+        );
+        let pt = part_tree(&bw, &gz, part("fit_data", &gz), depth, &budget);
+        assert_eq!(
+            (pt.sub.is_some(), pt.limit.is_some()),
+            (!deep, deep),
+            "{depth}"
+        );
+        let pt = part_tree(&bw, &gz, part("gzip", &gz), depth, &budget);
+        assert_eq!(
+            (pt.decoded.is_some(), pt.limit.is_some()),
+            (!deep, deep),
+            "{depth}"
+        );
+    }
+    // a plain device tree is not opened, only written out: not a limit
+    let dtb = fit::tests::blob_for_tests(
+        [&1u32.to_be_bytes()[..], &[0; 4], &2u32.to_be_bytes()].concat(),
+        b"",
+    );
+    let pt = part_tree(&bw, &dtb, part("dtb", &dtb), MAX_DEPTH, &budget);
+    assert!(pt.limit.is_none() && matches!(pt.dts, Some(Ok(_))));
+}
+
+#[test]
+fn limits_make_the_run_incomplete_with_strict_limits() {
+    let status = |strict_limits| crate::manifest::Status {
+        store: String::new(),
+        source: Vec::new(),
+        scan_errors: 0,
+        unpack_errors: Some(0),
+        unpack_limits: 1,
+        strict_limits,
+        symlinks: "text",
+        report: None,
+    };
+    assert!(status(false).complete());
+    assert!(!status(true).complete());
+}
+
+#[test]
+fn the_depth_limit_can_be_chosen() {
+    // with --unpack-max-depth N, the stream at level N is the limit (at 0,
+    // nothing at all is opened)
+    let data = gzipped(b"innermost ".repeat(100), 10);
+    let bw = binwalk::Binwalk::new();
+    for max_depth in [0, 2, 9, 10] {
+        let budget = Budget {
+            max_depth,
+            ..Budget::new(1 << 20, 1 << 30)
+        };
+        let mut parts = analyze(&bw, &data, 0, &budget);
+        let mut level = 0;
+        let limit = loop {
+            let Some(pt) = parts.pop() else {
+                break None;
+            };
+            match pt.decoded {
+                Some(Ok(d)) => {
+                    parts = d.inner;
+                    level += 1;
+                }
+                _ => break pt.limit,
+            }
+        };
+        if max_depth < 10 {
+            assert_eq!(level, max_depth);
+            let why = limit.unwrap();
+            assert!(
+                why.contains(&format!("more than {max_depth} levels")),
+                "{why}"
+            );
+        } else {
+            // all 10 opened: what is inside is plain text, nothing deeper
+            assert_eq!(level, 10);
+            assert!(limit.is_none());
+        }
+    }
+}

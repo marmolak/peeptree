@@ -182,8 +182,14 @@ ax53.bin.unpacked/
   `NAME.out`, with the extension of their content when it is recognised
   (`0x00001000.gzip.gz.out.tar`): gzip, zlib, xz, LZMA, bzip2, and the payload
   of U-Boot images (uncompressed, gzip, bzip2 or LZMA). The decompressed data
-  is scanned again, up to 8 levels deep, and what is found in it goes to a
-  `NAME.out.unpacked` directory.
+  is scanned again, and what is found in it goes to a `NAME.out.unpacked`
+  directory.
+- Formats inside formats (decompressed data, UBI volumes, FIT images) are
+  opened up to `--unpack-max-depth` levels deep (default 8, at most 64; a
+  TP-Link firmware, its UBI volume, the FIT in it, the kernel and its
+  initramfs take 5). A part deeper than that which would be opened is shown
+  unopened, `(not opened: nested too deep)` in its description, and is
+  reported as a limit; a FIT there is not shown as a plain device tree.
 - A stream that stops with an error or reaches a limit is kept as far as it
   got; its description in the manifest says so. One that cannot be
   decompressed at all gets `NAME.out_error.txt` instead.
@@ -374,8 +380,8 @@ not complete. Peeptree goes on, but says so everywhere:
   written to `--error-report FILE`, or with `--manifest FILE` to
   `FILE.errors.tsv`; like the manifest it must be a new file outside the
   source. Without either, errors go to stderr only.
-- **`kind`:** `error`, or `limit` for what `--unpack-max-mib` and
-  `--unpack-mem-mib` left out. Limits are your choice and are listed, but do
+- **`kind`:** `error`, or `limit` for what `--unpack-max-mib`,
+  `--unpack-mem-mib` and `--unpack-max-depth` left out. Limits are your choice and are listed, but do
   not make a run incomplete, unless `--strict-limits` is given: then they
   count like errors (status `INCOMPLETE`, exit status 3, or 2 with
   `--strict`).

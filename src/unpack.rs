@@ -350,14 +350,18 @@ fn fit_parts(images: Vec<fit::FitImage>) -> Vec<Part> {
 pub const ERROR_NOTE: &str = "_unpack_error.txt";
 
 /// Decompressed data, volumes and FIT images are scanned again; this many
-/// levels at most (firmware -> UBI volume -> FIT -> kernel -> initramfs
-/// takes 5).
-const MAX_DEPTH: u32 = 8;
+/// levels at most by default (firmware -> UBI volume -> FIT -> kernel ->
+/// initramfs takes 5), --unpack-max-depth. A part deeper that would be
+/// opened is a limit.
+pub const MAX_DEPTH: u32 = 8;
+/// The most --unpack-max-depth allows: each level is a few calls deeper
+/// on the stack.
+pub const MAX_DEPTH_ALLOWED: u32 = 64;
 
 /// A part, and what decompressing it gave.
 pub struct PartTree {
     pub part: Part,
-    /// None: not a compressed format (or too deep).
+    /// None: not a compressed format, or too deep (then `limit` says so).
     pub decoded: Option<Result<DecodedTree, Failure>>,
     /// The contents of a file system image or archive.
     pub image: Option<Result<image::Image, Failure>>,
@@ -368,8 +372,10 @@ pub struct PartTree {
     pub sub: Option<Vec<PartTree>>,
     /// Source text of a plain device tree.
     pub dts: Option<Result<fit::Dts, fit::Refused>>,
-    /// Why this part is the rest of the data, not looked into: the memory
-    /// limit ran out before its parts could be shown.
+    /// A limit that kept this part from being shown in full: it is the
+    /// rest of the data, not looked into, as the memory limit ran out
+    /// before its parts could be shown; or it is nested too deep to be
+    /// opened.
     pub limit: Option<String>,
     /// Images of a FIT that could not be found, and why: errors, shown in
     /// a note next to the images that could.
@@ -398,6 +404,8 @@ struct Budget {
     /// Whole files held while they are scanned: at most `per_stream` bytes
     /// together, unless one file alone is larger.
     inputs: Gate,
+    /// How deep formats in formats are opened (--unpack-max-depth).
+    max_depth: u32,
 }
 
 impl Budget {
@@ -410,6 +418,7 @@ impl Budget {
                 freed: Condvar::new(),
                 cap: per_stream,
             },
+            max_depth: MAX_DEPTH,
         }
     }
 
@@ -621,6 +630,13 @@ fn rest_part(data: &[u8], offset: u64, why: String) -> PartTree {
     }
 }
 
+/// The limit for `part`, not opened for being nested too deep (`what` says
+/// more), which its description says too.
+fn too_deep_limit(part: &mut Part, what: String, max: u32) -> String {
+    part.description.push_str(" (not opened: nested too deep)");
+    format!("not opened{what}: formats nested more than {max} levels deep (--unpack-max-depth)")
+}
+
 /// What can be made of one part of `data`.
 fn part_tree(
     bw: &binwalk::Binwalk,
@@ -629,7 +645,16 @@ fn part_tree(
     depth: u32,
     budget: &Budget,
 ) -> PartTree {
-    let method = decode::Method::for_signature(&part.name).filter(|_| depth < MAX_DEPTH);
+    // Deeper than the limit nothing is opened, and what would have been is
+    // a limit (also a FIT, which is not then shown as a plain device tree).
+    let max = budget.max_depth;
+    let too_deep = depth >= max;
+    let mut limit = None;
+    let method = decode::Method::for_signature(&part.name);
+    if too_deep && (method.is_some() || matches!(part.name.as_str(), "ubi" | "fit_data")) {
+        limit = Some(too_deep_limit(&mut part, String::new(), max));
+    }
+    let method = method.filter(|_| !too_deep);
     let input = bytes_of(data, &part);
     let decoded = method.map(|m| {
         let decoded = decode::decode(m, input, budget.per_stream, &|n| budget.take(n))?;
@@ -643,7 +668,7 @@ fn part_tree(
         "tarball" => Some(tarball::read(input, take).map_err(Failure::from)),
         _ => None,
     };
-    let ubi = (part.name == "ubi" && depth < MAX_DEPTH).then(|| {
+    let ubi = (part.name == "ubi" && !too_deep).then(|| {
         ubi::read(input, take).map(|u| UbiTree {
             peb_size: u.peb_size,
             skipped: u.skipped,
@@ -666,10 +691,18 @@ fn part_tree(
             fit::images(input, &mut |n| scratch.take(n), &mut |n| scratch.give(n))
         })
     });
-    let mut limit = None;
     let mut not_shown = Vec::new();
     let sub = match (part.name.as_str(), fit) {
-        ("dtb", Some(Ok(fit))) if depth < MAX_DEPTH => {
+        ("dtb", Some(Ok(fit))) if too_deep => {
+            let n = fit.images.len() + fit.skipped.len();
+            limit = Some(too_deep_limit(
+                &mut part,
+                format!(" (a FIT; its {n} images not shown)"),
+                max,
+            ));
+            None
+        }
+        ("dtb", Some(Ok(fit))) => {
             // the images that could not be found are kept, as errors
             match scratch.keep(fit.skipped_paid) {
                 Ok(()) => not_shown = fit.skipped,
@@ -693,7 +726,7 @@ fn part_tree(
             limit = Some(format!("not read as a FIT: {}", r.message));
             None
         }
-        ("fit_data", _) if depth < MAX_DEPTH => Some(analyze(bw, input, depth + 1, budget)),
+        ("fit_data", _) if !too_deep => Some(analyze(bw, input, depth + 1, budget)),
         _ => None,
     };
     drop(scratch);
@@ -1268,11 +1301,15 @@ pub struct Unpacker {
 
 impl Unpacker {
     /// Files larger than `max_size` are not scanned; decompressed data may
-    /// take `mem_limit` bytes in all.
-    pub fn new(max_size: u64, mem_limit: u64) -> Self {
+    /// take `mem_limit` bytes in all; formats in formats are opened
+    /// `max_depth` levels deep.
+    pub fn new(max_size: u64, mem_limit: u64, max_depth: u32) -> Self {
         Unpacker {
             binwalk: binwalk::Binwalk::new(),
-            budget: Budget::new(max_size, mem_limit),
+            budget: Budget {
+                max_depth,
+                ..Budget::new(max_size, mem_limit)
+            },
             // Each scan holds a whole file in memory; a few at a time is plenty.
             pool: rayon::ThreadPoolBuilder::new()
                 .num_threads(rayon::current_num_threads().min(4))
