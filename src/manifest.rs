@@ -194,10 +194,11 @@ pub fn tree_rows(tree: &Tree) -> impl Iterator<Item = Row> + '_ {
 }
 
 /// The TSV manifest: the status line, a header, then one line per file
-/// (directories are left out).
+/// (directories are left out). A row that cannot be read (the SQLite
+/// store) ends it with that error.
 pub fn write(
     mut w: impl Write,
-    rows: impl Iterator<Item = Row>,
+    rows: impl Iterator<Item = io::Result<Row>>,
     status: &Status,
 ) -> io::Result<()> {
     writeln!(w, "{}", status.line())?;
@@ -205,7 +206,11 @@ pub fn write(
         w,
         "name\toriginal_path\tsize\tmode\tuid\tgid\tmtime\tctime\tdev\tino\tnlink\tcontent_type\toffset\tdetail"
     )?;
-    for r in rows.filter(|r| r.kind != "dir") {
+    for r in rows {
+        let r = r?;
+        if r.kind == "dir" {
+            continue;
+        }
         let stat = match &r.stat {
             Some(s) => format!(
                 "{}.{:09}\t{}\t{}\t{}",

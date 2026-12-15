@@ -257,68 +257,54 @@ impl Store {
         })
     }
 
-    fn one(&self, sql: &str, p: impl rusqlite::Params) -> Option<Entry> {
+    // Every query returns the database's error, never an empty result in
+    // its place: "no such file" must mean that the file is not there, and a
+    // listing or the manifest must not end early unnoticed.
+
+    fn one(&self, sql: &str, p: impl rusqlite::Params) -> rusqlite::Result<Option<Entry>> {
         let db = self.db.lock().unwrap();
-        db.prepare_cached(sql)
-            .and_then(|mut s| s.query_row(p, |r| self.entry(r)).optional())
-            .unwrap_or_else(|e| {
-                eprintln!("peeptree: index: {e}");
-                None
-            })
+        let mut s = db.prepare_cached(sql)?;
+        s.query_row(p, |r| self.entry(r)).optional()
     }
 
     /// The file named `name` in the root of the view.
-    pub fn lookup(&self, name: &[u8]) -> Option<Entry> {
+    pub fn lookup(&self, name: &[u8]) -> rusqlite::Result<Option<Entry>> {
         let key = fold(name, self.fold_case);
         self.one("SELECT * FROM files WHERE key = ?1", [key])
     }
 
-    pub fn get(&self, id: u64) -> Option<Entry> {
+    pub fn get(&self, id: u64) -> rusqlite::Result<Option<Entry>> {
         self.one("SELECT * FROM files WHERE id = ?1", [id as i64])
     }
 
     /// Whether a name is taken in the root (folded as the view folds it).
-    pub fn taken(&self, name: &[u8]) -> bool {
+    pub fn taken(&self, name: &[u8]) -> rusqlite::Result<bool> {
         let key = fold(name, self.fold_case);
         let db = self.db.lock().unwrap();
-        db.prepare_cached("SELECT EXISTS (SELECT 1 FROM files WHERE key = ?1)")
-            .and_then(|mut s| s.query_row([key], |r| r.get(0)))
-            .unwrap_or(false)
+        let mut s = db.prepare_cached("SELECT EXISTS (SELECT 1 FROM files WHERE key = ?1)")?;
+        s.query_row([key], |r| r.get(0))
     }
 
     /// Up to `limit` (id, name) pairs after `after`, in id order.
-    pub fn list(&self, after: u64, limit: usize) -> Vec<(u64, OsString)> {
+    pub fn list(&self, after: u64, limit: usize) -> rusqlite::Result<Vec<(u64, OsString)>> {
         let db = self.db.lock().unwrap();
-        let run = || -> rusqlite::Result<Vec<(u64, OsString)>> {
-            let mut s =
-                db.prepare_cached("SELECT id, name FROM files WHERE id > ?1 ORDER BY id LIMIT ?2")?;
-            let rows = s.query_map(params![after as i64, limit as i64], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, OsString::from_vec(r.get(1)?)))
-            })?;
-            rows.collect()
-        };
-        run().unwrap_or_default()
+        let mut s =
+            db.prepare_cached("SELECT id, name FROM files WHERE id > ?1 ORDER BY id LIMIT ?2")?;
+        let rows = s.query_map(params![after as i64, limit as i64], |r| {
+            Ok((r.get::<_, i64>(0)? as u64, OsString::from_vec(r.get(1)?)))
+        })?;
+        rows.collect()
     }
 
-    /// Every file, in id order, `batch` at a time.
-    pub fn for_each(&self, batch: usize, mut f: impl FnMut(Vec<Entry>)) {
+    /// Every file, in id order, `batch` at a time; stops at the first error.
+    pub fn for_each(&self, batch: usize, mut f: impl FnMut(Vec<Entry>)) -> rusqlite::Result<()> {
         let mut after = 0;
         loop {
-            let chunk: Vec<Entry> = {
-                let db = self.db.lock().unwrap();
-                let run = || -> rusqlite::Result<Vec<Entry>> {
-                    let mut s = db
-                        .prepare_cached("SELECT * FROM files WHERE id > ?1 ORDER BY id LIMIT ?2")?;
-                    let rows =
-                        s.query_map(params![after as i64, batch as i64], |r| self.entry(r))?;
-                    rows.collect()
-                };
-                run().unwrap_or_else(|e| {
-                    eprintln!("peeptree: index: {e}");
-                    Vec::new()
-                })
+            let mut chunk = Vec::with_capacity(batch);
+            self.for_each_after(after, batch, |e| chunk.push(e))?;
+            let Some(last) = chunk.last() else {
+                return Ok(());
             };
-            let Some(last) = chunk.last() else { break };
             after = last.id;
             f(chunk);
         }
@@ -326,7 +312,7 @@ impl Store {
 
     /// How many files, how many named differently from their basename, and
     /// how many got an extension from their content.
-    pub fn counts(&self) -> (u64, u64, u64) {
+    pub fn counts(&self) -> rusqlite::Result<(u64, u64, u64)> {
         let db = self.db.lock().unwrap();
         db.query_row(
             "SELECT count(*), coalesce(sum(name != base), 0), coalesce(sum(generated), 0)
@@ -340,40 +326,46 @@ impl Store {
                 ))
             },
         )
-        .unwrap_or((0, 0, 0))
     }
 
-    /// The manifest rows of every file, in id order, fetched in batches.
-    pub fn rows(&self) -> impl Iterator<Item = crate::manifest::Row> + '_ {
+    /// The manifest rows of every file, in id order, fetched in batches. An
+    /// error ends them, as the last item.
+    pub fn rows(&self) -> impl Iterator<Item = rusqlite::Result<crate::manifest::Row>> + '_ {
         let mut after = 0;
         let mut buf = std::collections::VecDeque::new();
+        let mut failed = false;
         std::iter::from_fn(move || {
+            if failed {
+                return None;
+            }
             if buf.is_empty() {
                 let mut chunk = Vec::new();
-                self.for_each_after(after, 4096, |e| chunk.push(e));
+                if let Err(e) = self.for_each_after(after, 4096, |e| chunk.push(e)) {
+                    failed = true;
+                    return Some(Err(e));
+                }
                 if let Some(last) = chunk.last() {
                     after = last.id;
                 }
                 buf.extend(chunk.into_iter().map(row));
             }
-            buf.pop_front()
+            buf.pop_front().map(Ok)
         })
     }
 
-    fn for_each_after(&self, after: u64, limit: usize, mut f: impl FnMut(Entry)) {
+    fn for_each_after(
+        &self,
+        after: u64,
+        limit: usize,
+        mut f: impl FnMut(Entry),
+    ) -> rusqlite::Result<()> {
         let db = self.db.lock().unwrap();
-        let mut run = || -> rusqlite::Result<()> {
-            let mut s =
-                db.prepare_cached("SELECT * FROM files WHERE id > ?1 ORDER BY id LIMIT ?2")?;
-            let mut rows = s.query(params![after as i64, limit as i64])?;
-            while let Some(r) = rows.next()? {
-                f(self.entry(r)?);
-            }
-            Ok(())
-        };
-        if let Err(e) = run() {
-            eprintln!("peeptree: index: {e}");
+        let mut s = db.prepare_cached("SELECT * FROM files WHERE id > ?1 ORDER BY id LIMIT ?2")?;
+        let mut rows = s.query(params![after as i64, limit as i64])?;
+        while let Some(r) = rows.next()? {
+            f(self.entry(r)?);
         }
+        Ok(())
     }
 
     /// Run `f` on the database (writing the index into the same file).
@@ -411,8 +403,55 @@ fn row(e: Entry) -> crate::manifest::Row {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A store of `n` files, f0 .. f(n-1), with every column set.
+    pub fn sample(n: usize) -> Store {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        for i in 0..n {
+            let name = format!("f{i}");
+            db.execute(
+                "INSERT INTO scan VALUES (?1, ?2, ?2, 0, NULL, 1, ?3, 33188, 1, 0, 0, 5, 1, \
+                 4096, 0, 0, 0, 0, 0, 0, NULL, NULL)",
+                params![
+                    format!("d/{name}").as_bytes(),
+                    name.as_bytes(),
+                    i as i64 + 10
+                ],
+            )
+            .unwrap();
+        }
+        finish(db, PathBuf::from("/src"), false, NameMode::Parent).unwrap()
+    }
+
+    #[test]
+    fn errors_are_errors_not_missing_files() {
+        let store = sample(3);
+        assert_eq!(store.lookup(b"f1").unwrap().unwrap().found.meta.ino, 11);
+        assert!(store.lookup(b"nope").unwrap().is_none());
+        assert!(store.get(1).unwrap().is_some());
+        assert!(store.taken(b"f2").unwrap());
+        assert_eq!(store.list(0, 10).unwrap().len(), 3);
+        assert_eq!(store.counts().unwrap().0, 3);
+        assert_eq!(store.rows().filter(|r| r.is_ok()).count(), 3);
+        let mut seen = 0;
+        store.for_each(2, |b| seen += b.len()).unwrap();
+        assert_eq!(seen, 3);
+
+        // the index broken under it, as by a damaged file or disk
+        store.with_db(|db| db.execute_batch("DROP TABLE files").unwrap());
+        assert!(store.lookup(b"f1").is_err());
+        assert!(store.get(1).is_err());
+        assert!(store.taken(b"f2").is_err());
+        assert!(store.list(0, 10).is_err());
+        assert!(store.counts().is_err());
+        assert!(store.for_each(2, |_| panic!("no batch")).is_err());
+        let rows: Vec<_> = store.rows().collect();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_err());
+    }
 
     /// The SQL naming must give exactly what naming::assign gives.
     #[test]

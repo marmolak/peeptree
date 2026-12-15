@@ -27,7 +27,7 @@ use rayon::slice::ParallelSliceMut;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::BufWriter;
+use std::io::{self, BufWriter};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -294,7 +294,9 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
             let db = db.map_err(|e| format!("{}: {e}", path.display()))?;
             let store = store::finish(db, source.clone(), fold_case, cli.names)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            let (files, renamed, ext_added) = store.counts();
+            let (files, renamed, ext_added) = store
+                .counts()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             let mode = if temp {
                 format!("sqlite (temporary {})", path.display())
             } else {
@@ -372,17 +374,31 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
                     unpacker.batch(&mut tree, items, &|_| false);
                 }
             }
-            Some(st) => st.for_each(4096, |entries| {
-                let items = entries
-                    .into_iter()
-                    .map(|e| unpack::Candidate {
-                        node: None,
-                        name: e.name,
-                        found: e.found,
-                    })
-                    .collect();
-                unpacker.batch(&mut tree, items, &|name| st.taken(name));
-            }),
+            Some(st) => {
+                // A name the index cannot check counts as taken, and the
+                // run then fails: nothing the store holds is skipped or
+                // named twice without notice.
+                let failed = std::cell::RefCell::new(None);
+                let walked = st.for_each(4096, |entries| {
+                    let items = entries
+                        .into_iter()
+                        .map(|e| unpack::Candidate {
+                            node: None,
+                            name: e.name,
+                            found: e.found,
+                        })
+                        .collect();
+                    unpacker.batch(&mut tree, items, &|name| {
+                        st.taken(name).unwrap_or_else(|e| {
+                            failed.borrow_mut().get_or_insert(e);
+                            true
+                        })
+                    });
+                });
+                if let Some(e) = walked.err().or(failed.into_inner()) {
+                    return Err(format!("the index could not be read: {e}").into());
+                }
+            }
         }
         let mut u = unpacker.stats;
         problems = std::mem::take(&mut u.problems);
@@ -466,10 +482,14 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         eprintln!("peeptree: index written to {}", path.display());
     }
     // the manifest's rows: the store's files first, as in memory
-    let rows = || -> Box<dyn Iterator<Item = manifest::Row> + '_> {
+    let rows = || -> Box<dyn Iterator<Item = io::Result<manifest::Row>> + '_> {
         match &store {
-            None => Box::new(manifest::tree_rows(&tree)),
-            Some(st) => Box::new(st.rows().chain(manifest::tree_rows(&tree))),
+            None => Box::new(manifest::tree_rows(&tree).map(Ok)),
+            Some(st) => Box::new(
+                st.rows()
+                    .map(|r| r.map_err(io::Error::other))
+                    .chain(manifest::tree_rows(&tree).map(Ok)),
+            ),
         }
     };
     if let (Some(path), Some(f)) = (&cli.manifest, manifest_file) {

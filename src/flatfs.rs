@@ -169,10 +169,14 @@ impl FlatFs {
         }
     }
 
-    /// A file of the SQLite store, by inode.
-    fn stored(&self, ino: INodeNo) -> Option<store::Entry> {
-        let id = ino.0.checked_sub(INO_BASE)?;
-        self.store.as_ref()?.get(id)
+    /// A file of the SQLite store, by inode, or what to reply: ENOENT when
+    /// there is no such file, EIO when the store cannot be read (so that a
+    /// broken index never passes for a missing file).
+    fn stored(&self, ino: INodeNo) -> Result<store::Entry, Errno> {
+        let (Some(id), Some(store)) = (ino.0.checked_sub(INO_BASE), &self.store) else {
+            return Err(Errno::ENOENT);
+        };
+        store.get(id).map_err(db_error)?.ok_or(Errno::ENOENT)
     }
 
     fn stored_attr(e: &store::Entry) -> FileAttr {
@@ -221,7 +225,10 @@ impl FlatFs {
         }
         let mut after = offset.saturating_sub(INO_BASE);
         loop {
-            let batch = store.list(after, 1024);
+            let batch = match store.list(after, 1024) {
+                Ok(b) => b,
+                Err(e) => return reply.error(db_error(e)),
+            };
             if batch.is_empty() {
                 break;
             }
@@ -438,8 +445,9 @@ impl Filesystem for FlatFs {
             Some(i) => reply.entry(&TTL, &self.attr(i), Generation(0)),
             None => match (parent, &self.store) {
                 (ROOT, Some(store)) => match store.lookup(name.as_bytes()) {
-                    Some(e) => reply.entry(&TTL, &Self::stored_attr(&e), Generation(0)),
-                    None => reply.error(Errno::ENOENT),
+                    Ok(Some(e)) => reply.entry(&TTL, &Self::stored_attr(&e), Generation(0)),
+                    Ok(None) => reply.error(Errno::ENOENT),
+                    Err(e) => reply.error(db_error(e)),
                 },
                 _ => reply.error(Errno::ENOENT),
             },
@@ -450,8 +458,8 @@ impl Filesystem for FlatFs {
         match self.idx(ino) {
             Some(i) => reply.attr(&TTL, &self.attr(i)),
             None => match self.stored(ino) {
-                Some(e) => reply.attr(&TTL, &Self::stored_attr(&e)),
-                None => reply.error(Errno::ENOENT),
+                Ok(e) => reply.attr(&TTL, &Self::stored_attr(&e)),
+                Err(e) => reply.error(e),
             },
         }
     }
@@ -470,8 +478,7 @@ impl Filesystem for FlatFs {
         match self.idx(ino).map(|i| &self.tree.nodes[i].kind) {
             Some(Kind::Dir { .. }) => reply.opened(FileHandle(0), FopenFlags::empty()),
             Some(_) => reply.error(Errno::ENOTDIR),
-            None if self.stored(ino).is_some() => reply.error(Errno::ENOTDIR),
-            None => reply.error(Errno::ENOENT),
+            None => reply.error(self.stored(ino).map_or_else(|e| e, |_| Errno::ENOTDIR)),
         }
     }
 
@@ -530,8 +537,8 @@ impl Filesystem for FlatFs {
         }
         let Some(idx) = self.idx(ino) else {
             return match self.stored(ino) {
-                Some(e) => self.open_file(&e.found, 0, e.found.meta.len(), reply),
-                None => reply.error(Errno::ENOENT),
+                Ok(e) => self.open_file(&e.found, 0, e.found.meta.len(), reply),
+                Err(e) => reply.error(e),
             };
         };
         let (found, base, len) = match self.data(idx) {
@@ -585,8 +592,8 @@ impl Filesystem for FlatFs {
     }
 
     fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
-        if self.idx(ino).is_none() && self.stored(ino).is_none() {
-            reply.error(Errno::ENOENT)
+        if let (None, Err(e)) = (self.idx(ino), self.stored(ino)) {
+            reply.error(e)
         } else if mask.contains(AccessFlags::W_OK) {
             reply.error(Errno::EROFS)
         } else {
@@ -595,10 +602,12 @@ impl Filesystem for FlatFs {
     }
 
     fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        let attrs = match (self.idx(ino), self.stored(ino)) {
-            (Some(idx), _) => self.xattrs(idx),
-            (None, Some(e)) => Self::stored_xattrs(&e),
-            (None, None) => return reply.error(Errno::ENOENT),
+        let attrs = match self.idx(ino) {
+            Some(idx) => self.xattrs(idx),
+            None => match self.stored(ino) {
+                Ok(e) => Self::stored_xattrs(&e),
+                Err(e) => return reply.error(e),
+            },
         };
         let Some((_, value)) = attrs.iter().find(|(n, _)| n.as_bytes() == name.as_bytes()) else {
             return reply.error(Errno::NO_XATTR);
@@ -607,10 +616,12 @@ impl Filesystem for FlatFs {
     }
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        let attrs = match (self.idx(ino), self.stored(ino)) {
-            (Some(idx), _) => self.xattrs(idx),
-            (None, Some(e)) => Self::stored_xattrs(&e),
-            (None, None) => return reply.error(Errno::ENOENT),
+        let attrs = match self.idx(ino) {
+            Some(idx) => self.xattrs(idx),
+            None => match self.stored(ino) {
+                Ok(e) => Self::stored_xattrs(&e),
+                Err(e) => return reply.error(e),
+            },
         };
         let mut names = Vec::new();
         for (n, _) in attrs {
@@ -621,15 +632,39 @@ impl Filesystem for FlatFs {
     }
 
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
-        let stored = self.store.as_ref().map_or(0, |s| s.counts().0);
+        let stored = match self.store.as_ref().map(|s| s.counts()) {
+            None => 0,
+            Some(Ok((n, _, _))) => n,
+            Some(Err(e)) => return reply.error(db_error(e)),
+        };
         let files = self.tree.nodes.len() as u64 + stored;
         reply.statfs(0, 0, 0, files, 0, 4096, 255, 4096);
     }
 }
 
+/// A store that cannot be read is an I/O error, never a missing file. The
+/// cause goes to stderr, as the reply has only a number.
+fn db_error(e: rusqlite::Error) -> Errno {
+    eprintln!("peeptree: index: {e}");
+    Errno::EIO
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_store_is_an_io_error() {
+        let store = store::tests::sample(2);
+        let fs = FlatFs::new(Tree::new(false), Some(store), Symlinks::Text);
+        assert_eq!(fs.stored(INodeNo(INO_BASE + 1)).unwrap().found.meta.ino, 10);
+        assert_eq!(fs.stored(INodeNo(INO_BASE + 9)).err(), Some(Errno::ENOENT));
+        fs.store
+            .as_ref()
+            .unwrap()
+            .with_db(|db| db.execute_batch("DROP TABLE files").unwrap());
+        assert_eq!(fs.stored(INodeNo(INO_BASE + 1)).err(), Some(Errno::EIO));
+    }
 
     #[test]
     fn reads_stay_inside_the_part() {

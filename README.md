@@ -322,6 +322,11 @@ source. Its path is printed, and it is deleted when peeptree ends, also on
 Ctrl-C. It holds case data: should peeptree be killed (`kill -9`, a crash),
 delete `peeptree-*.sqlite` from that directory yourself.
 
+An error reading the SQLite store is never taken for a missing file: before
+the view is mounted it stops the run (exit status 1), as the manifest could
+not list every file; in the mounted view it is an I/O error (`EIO`), not
+"no such file", and the cause goes to stderr.
+
 ## Completeness and errors
 
 A directory that cannot be read, an entry without metadata, a subdirectory
