@@ -2,7 +2,8 @@
 //! format and the variants seen in router firmware (big endian, AVM,
 //! Netgear, SquashFS 3 with LZMA, ...). Files are decompressed into memory.
 
-use crate::image::{clean_path, Entry, EntryKind, Image, Meta};
+use crate::decode::Failure;
+use crate::image::{symlink, Builder, EntryKind, Image, Meta, ENTRY_COST};
 use backhand::kind::Kind;
 use backhand::traits::filesystem::BackhandInnerNode;
 use backhand::{create_squashfs_from_kind, FilesystemReaderTrait};
@@ -44,11 +45,23 @@ fn open_any(data: &[u8]) -> Result<(&'static str, Box<dyn FilesystemReaderTrait 
 
 /// Read the image in `data`. `take(n)` is asked before each file of `n`
 /// bytes is decompressed and says whether it may be (memory limits).
-pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Result<Image, String> {
+pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<Image, Failure> {
+    let mut b = Builder::new(take);
+    // backhand reads every inode and directory before the first file is
+    // seen: pay for them first, by the count the superblock gives.
+    if let Some(n) = inode_count(data) {
+        if let Err(why) = b.take(n.saturating_mul(ENTRY_COST)) {
+            return Err(Failure {
+                message: format!("{n} files and directories: {why}"),
+                limit: true,
+            });
+        }
+    }
     let (variant, fs) = open_any(data)?;
-    let mut entries = Vec::new();
     for node in fs.files() {
-        let raw = node.fullpath.as_os_str().as_bytes();
+        if b.stopped() {
+            break;
+        }
         let h = node.header;
         let meta = Meta {
             mode: h.permissions & 0o7777,
@@ -58,10 +71,8 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
         };
         let kind = match &node.inner {
             BackhandInnerNode::Dir => EntryKind::Dir,
-            BackhandInnerNode::Symlink { link } => {
-                EntryKind::Symlink(link.as_os_str().as_bytes().to_vec())
-            }
-            BackhandInnerNode::File(file) => match take(file.file_len() as u64) {
+            BackhandInnerNode::Symlink { link } => symlink(link.as_os_str().as_bytes()),
+            BackhandInnerNode::File(file) => match b.take(file.file_len() as u64) {
                 Err(why) => EntryKind::OverLimit(why),
                 Ok(()) => match fs.file_data(file) {
                     Ok(bytes) => EntryKind::File(bytes),
@@ -77,20 +88,20 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
             BackhandInnerNode::NamedPipe => EntryKind::Special("FIFO".into()),
             BackhandInnerNode::Socket => EntryKind::Special("socket".into()),
         };
-        match clean_path(raw) {
-            Ok(path) => entries.push(Entry { path, meta, kind }),
-            Err(why) => entries.push(Entry {
-                path: raw.to_vec(),
-                meta,
-                kind: EntryKind::Omitted(why),
-            }),
-        }
+        b.push(node.fullpath.as_os_str().as_bytes(), meta, kind);
     }
-    Ok(Image {
-        format: format!("SquashFS ({variant})"),
-        entries,
-        problems: Vec::new(),
-    })
+    Ok(b.finish(format!("SquashFS ({variant})")))
+}
+
+/// The number of inodes the superblock gives: a 32-bit count after the
+/// magic in SquashFS 3 and 4, little endian ("hsqs") or big ("sqsh").
+fn inode_count(data: &[u8]) -> Option<u64> {
+    let n: [u8; 4] = data.get(4..8)?.try_into().ok()?;
+    match data.get(..4)? {
+        b"hsqs" => Some(u32::from_le_bytes(n) as u64),
+        b"sqsh" => Some(u32::from_be_bytes(n) as u64),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -140,9 +151,55 @@ pub mod tests {
     #[test]
     fn limits_omit_files() {
         let img = sample_image();
-        let fs = read(&img, |_| Err("over the limit".into())).unwrap();
+        let data_len = b"root:x:0:0::/root:/bin/ash\n".len() as u64;
+        let fs = read(&img, |n| {
+            if n == data_len {
+                Err("over the limit".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
         let passwd = fs.entries.iter().find(|e| e.path == b"etc/passwd").unwrap();
         assert!(matches!(&passwd.kind, EntryKind::OverLimit(why) if why == "over the limit"));
+    }
+
+    #[test]
+    fn inodes_are_paid_for_before_the_image_is_opened() {
+        let img = sample_image();
+        assert_eq!(inode_count(&img), Some(4));
+        // not even the inodes fit
+        let f = read(&img, |_| Err("used up".into())).err().unwrap();
+        assert!(f.limit);
+        assert_eq!(f.message, "4 files and directories: used up");
+        // a forged count far beyond the budget
+        let mut forged = img.clone();
+        forged[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut left = 1u64 << 30;
+        let f = read(&forged, |n| {
+            left = left.checked_sub(n).ok_or("used up")?;
+            Ok(())
+        })
+        .err()
+        .unwrap();
+        assert!(f.limit);
+    }
+
+    #[test]
+    fn reading_stops_when_entries_use_up_the_budget() {
+        let img = sample_image();
+        // the inodes, and then room for about two entries
+        let mut left = 4 * ENTRY_COST + 2 * ENTRY_COST + 100;
+        let fs = read(&img, |n| {
+            left = left.checked_sub(n).ok_or("used up")?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(fs.entries.len() < 4);
+        assert!(fs
+            .stopped
+            .unwrap()
+            .starts_with("used up: reading stopped at entry"));
     }
 
     #[test]

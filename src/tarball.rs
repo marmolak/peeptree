@@ -1,25 +1,28 @@
 //! Reading tar archives found by --unpack (ustar, GNU and pax), such as an
 //! OpenWrt sysupgrade image or a configuration backup.
 
-use crate::image::{clean_path, Entry, EntryKind, Image, Meta};
+use crate::image::{clean_path, symlink, Builder, EntryKind, Image, Meta};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use tar::EntryType;
 
 /// Read the archive in `data`. `take(n)` is asked before each file of `n`
 /// bytes is kept and says whether it may be (memory limits).
-pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Result<Image, String> {
+pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<Image, String> {
     let mut archive = tar::Archive::new(Cursor::new(data));
     let iter = archive.entries().map_err(|e| e.to_string())?;
-    let mut entries = Vec::new();
-    let mut problems = Vec::new();
+    let mut b = Builder::new(take);
     // cleaned path -> index, for hard links
     let mut files: HashMap<Vec<u8>, usize> = HashMap::new();
     for item in iter {
+        if b.stopped() {
+            break;
+        }
         let mut e = match item {
             Ok(e) => e,
-            Err(err) if !entries.is_empty() => {
-                problems.push(format!("archive damaged: {err}; the rest is not read"));
+            Err(err) if !b.entries.is_empty() => {
+                b.problems
+                    .push(format!("archive damaged: {err}; the rest is not read"));
                 break;
             }
             Err(err) => return Err(err.to_string()),
@@ -34,20 +37,9 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
         let raw_path = e.path_bytes().into_owned();
         let link = e.link_name_bytes().map(|l| l.into_owned());
         let entry_type = h.entry_type();
-        let path = match clean_path(&raw_path) {
-            Ok(p) => p,
-            Err(why) => {
-                entries.push(Entry {
-                    path: raw_path,
-                    meta,
-                    kind: EntryKind::Omitted(why),
-                });
-                continue;
-            }
-        };
         let kind = match entry_type {
             EntryType::Directory => EntryKind::Dir,
-            EntryType::Symlink => EntryKind::Symlink(link.unwrap_or_default()),
+            EntryType::Symlink => symlink(link.as_deref().unwrap_or_default()),
             EntryType::Link => {
                 // a hard link carries no data: take the linked file's
                 let target = link.as_deref().map(clean_path);
@@ -55,10 +47,10 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
                     .and_then(|t| t.ok())
                     .and_then(|t| files.get(&t).copied())
                 {
-                    Some(i) => match &entries[i].kind {
+                    Some(i) => match &b.entries[i].kind {
                         EntryKind::File(d) => {
                             let d = d.clone();
-                            match take(d.len() as u64) {
+                            match b.take(d.len() as u64) {
                                 Ok(()) => EntryKind::File(d),
                                 Err(why) => EntryKind::OverLimit(why),
                             }
@@ -76,7 +68,7 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
             EntryType::Fifo => EntryKind::Special("FIFO".into()),
             EntryType::Regular | EntryType::Continuous | EntryType::GNUSparse => {
                 let size = e.size();
-                match take(size) {
+                match b.take(size) {
                     Err(why) => EntryKind::OverLimit(why),
                     Ok(()) => {
                         let mut d = Vec::with_capacity(size as usize);
@@ -94,19 +86,18 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
             | EntryType::GNULongLink => continue,
             other => EntryKind::Omitted(format!("unsupported tar entry type {other:?}")),
         };
-        if let EntryKind::File(_) = kind {
-            files.insert(path.clone(), entries.len());
+        let is_file = matches!(kind, EntryKind::File(_));
+        let idx = b.entries.len();
+        if b.push(&raw_path, meta, kind) && is_file {
+            if let Ok(path) = clean_path(&raw_path) {
+                files.insert(path, idx);
+            }
         }
-        entries.push(Entry { path, meta, kind });
     }
-    if entries.is_empty() && problems.is_empty() {
+    if b.entries.is_empty() && b.problems.is_empty() && !b.stopped() {
         return Err("no entries".into());
     }
-    Ok(Image {
-        format: "tar".into(),
-        entries,
-        problems,
-    })
+    Ok(b.finish("tar".into()))
 }
 
 #[cfg(test)]

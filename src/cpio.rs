@@ -2,7 +2,7 @@
 //! a Linux kernel: the "newc" and "crc" formats (ASCII hex headers, as used
 //! by the kernel) and the portable "odc" format (ASCII octal).
 
-use crate::image::{clean_path, special_kind, Entry, EntryKind, Image, Meta};
+use crate::image::{special_kind, symlink, Builder, EntryKind, Image, Meta};
 use std::collections::HashMap;
 
 const TRAILER: &[u8] = b"TRAILER!!!";
@@ -81,20 +81,19 @@ fn align(n: usize, a: usize) -> usize {
 
 /// Read the archive in `data`. `take(n)` is asked before each file of `n`
 /// bytes is kept and says whether it may be (memory limits).
-pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Result<Image, String> {
+pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<Image, String> {
     let format = match data.get(..6) {
         Some(b"070701") => "newc",
         Some(b"070702") => "crc",
         Some(b"070707") => "odc",
         _ => return Err("not a cpio archive (only newc, crc and odc are supported)".into()),
     };
-    let mut entries = Vec::new();
+    let mut b = Builder::new(take);
     // newc stores a hard-linked file's data only with its last link
     // (device, inode) -> entries
     let mut links: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
-    let mut problems = Vec::new();
     let mut pos = 0;
-    loop {
+    while !b.stopped() {
         let rest = &data[pos..];
         if rest.is_empty() {
             break;
@@ -113,8 +112,8 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
         let (h, raw_name, data_start, body) = match parsed {
             Ok(p) => p,
             // Keep what was read before a damaged or cut-off entry.
-            Err(e) if !entries.is_empty() => {
-                problems.push(format!(
+            Err(e) if !b.entries.is_empty() => {
+                b.problems.push(format!(
                     "archive damaged at byte {pos}: {e}; the rest is not read"
                 ));
                 break;
@@ -132,35 +131,25 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
             gid: h.gid,
             mtime: h.mtime,
         };
-        let path = match clean_path(raw_name) {
-            Ok(p) => p,
-            Err(e) => {
-                entries.push(Entry {
-                    path: raw_name.to_vec(),
-                    meta,
-                    kind: EntryKind::Omitted(e),
-                });
-                continue;
-            }
-        };
+        let mut link = None;
         let kind = match h.mode & 0o170000 {
             0o040000 => EntryKind::Dir,
-            0o120000 => EntryKind::Symlink(body.to_vec()),
+            0o120000 => symlink(body),
             0o100000 => {
                 if h.nlink > 1 && h.ino != 0 {
-                    links.entry((h.dev, h.ino)).or_default().push(entries.len());
+                    link = Some((h.dev, h.ino));
                 }
                 if let Some(stored) = h.check {
                     let sum = body.iter().fold(0u32, |s, &b| s.wrapping_add(b as u32));
                     if sum != stored {
-                        problems.push(format!(
+                        b.problems.push(format!(
                             "{}: the data does not match the archive's checksum (stored \
                              {stored:#010x}, computed {sum:#010x}); shown as stored",
-                            String::from_utf8_lossy(&path)
+                            String::from_utf8_lossy(raw_name)
                         ));
                     }
                 }
-                match take(body.len() as u64) {
+                match b.take(body.len() as u64) {
                     Ok(()) => EntryKind::File(body.to_vec()),
                     Err(why) => EntryKind::OverLimit(why),
                 }
@@ -170,25 +159,30 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
                 None => EntryKind::Omitted(format!("unknown file type {t:o}")),
             },
         };
-        entries.push(Entry { path, meta, kind });
+        let idx = b.entries.len();
+        if b.push(raw_name, meta, kind) {
+            if let Some(key) = link {
+                links.entry(key).or_default().push(idx);
+            }
+        }
     }
     // Give every link of a hard-linked file the data its last link carries.
     for idx in links.into_values().filter(|v| v.len() > 1) {
         let Some(&src) = idx
             .iter()
             .rev()
-            .find(|&&i| matches!(&entries[i].kind, EntryKind::File(d) if !d.is_empty()))
+            .find(|&&i| matches!(&b.entries[i].kind, EntryKind::File(d) if !d.is_empty()))
         else {
             continue;
         };
-        let EntryKind::File(content) = &entries[src].kind else {
+        let EntryKind::File(content) = &b.entries[src].kind else {
             unreachable!()
         };
         let content = content.clone();
         for &i in &idx {
-            if let EntryKind::File(d) = &entries[i].kind {
+            if let EntryKind::File(d) = &b.entries[i].kind {
                 if d.is_empty() && i != src {
-                    entries[i].kind = match take(content.len() as u64) {
+                    b.entries[i].kind = match b.take(content.len() as u64) {
                         Ok(()) => EntryKind::File(content.clone()),
                         Err(why) => EntryKind::OverLimit(why),
                     };
@@ -196,11 +190,7 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
             }
         }
     }
-    Ok(Image {
-        format: format!("cpio ({format})"),
-        entries,
-        problems,
-    })
+    Ok(b.finish(format!("cpio ({format})")))
 }
 
 #[cfg(test)]

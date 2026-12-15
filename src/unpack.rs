@@ -310,7 +310,7 @@ pub struct PartTree {
     /// None: not a compressed format (or too deep).
     pub decoded: Option<Result<DecodedTree, Failure>>,
     /// The contents of a file system image or archive.
-    pub image: Option<Result<image::Image, String>>,
+    pub image: Option<Result<image::Image, Failure>>,
     /// The volumes of a UBI image, and what is found in them.
     pub ubi: Option<Result<UbiTree, String>>,
     /// Parts of this part: the images of a FIT, or what binwalk finds in an
@@ -318,6 +318,9 @@ pub struct PartTree {
     pub sub: Option<Vec<PartTree>>,
     /// Source text of a plain device tree.
     pub dts: Option<Result<String, String>>,
+    /// Why this part is the rest of the data, not looked into: the memory
+    /// limit ran out before its parts could be shown.
+    pub limit: Option<String>,
 }
 
 pub struct UbiTree {
@@ -458,17 +461,11 @@ fn analyze(bw: &binwalk::Binwalk, data: &[u8], depth: u32, budget: &Budget) -> V
     if let [p] = parts.as_slice() {
         if p.name == "dtb" && p.offset == 0 && p.len == data.len() as u64 {
             if let Ok(images) = fit::images(data) {
-                return fit_parts(images)
-                    .into_iter()
-                    .map(|p| part_tree(bw, data, p, depth + 1, budget))
-                    .collect();
+                return paid_parts(bw, data, fit_parts(images), depth + 1, budget);
             }
         }
     }
-    parts
-        .into_iter()
-        .map(|part| part_tree(bw, data, part, depth, budget))
-        .collect()
+    paid_parts(bw, data, parts, depth, budget)
 }
 
 /// What can be made of one part of `data`.
@@ -489,8 +486,8 @@ fn part_tree(
     let take = |n| budget.take(n);
     let image = match part.name.as_str() {
         "squashfs" => Some(squashfs::read(input, take)),
-        "cpio" => Some(cpio::read(input, take)),
-        "tarball" => Some(tarball::read(input, take)),
+        "cpio" => Some(cpio::read(input, take).map_err(Failure::from)),
+        "tarball" => Some(tarball::read(input, take).map_err(Failure::from)),
         _ => None,
     };
     let ubi = (part.name == "ubi" && depth < MAX_DEPTH).then(|| {
@@ -511,12 +508,9 @@ fn part_tree(
     // A FIT shows its images; an uncompressed one is scanned as is.
     let fit_images = (part.name == "dtb").then(|| fit::images(input));
     let sub = match (part.name.as_str(), fit_images) {
-        ("dtb", Some(Ok(imgs))) if depth < MAX_DEPTH => Some(
-            fit_parts(imgs)
-                .into_iter()
-                .map(|p| part_tree(bw, input, p, depth + 1, budget))
-                .collect(),
-        ),
+        ("dtb", Some(Ok(imgs))) if depth < MAX_DEPTH => {
+            Some(paid_parts(bw, input, fit_parts(imgs), depth + 1, budget))
+        }
         ("fit_data", _) if depth < MAX_DEPTH => Some(analyze(bw, input, depth + 1, budget)),
         _ => None,
     };
@@ -529,7 +523,48 @@ fn part_tree(
         ubi,
         sub,
         dts,
+        limit: None,
     }
+}
+
+/// The parts of `data` that can be shown, each paid for from the budget
+/// (a node in the view takes memory even when it holds no data of its
+/// own). When the budget runs out, what is left from the first part not
+/// paid for is one part that is not looked into.
+fn paid_parts(
+    bw: &binwalk::Binwalk,
+    data: &[u8],
+    parts: Vec<Part>,
+    depth: u32,
+    budget: &Budget,
+) -> Vec<PartTree> {
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        if let Err(why) = budget.take(image::ENTRY_COST) {
+            let offset = part.offset;
+            let len = data.len() as u64 - offset.min(data.len() as u64);
+            out.push(PartTree {
+                part: Part {
+                    offset,
+                    len,
+                    name: "unknown".into(),
+                    description: format!("{len} bytes not looked into: {why}"),
+                    label: None,
+                },
+                decoded: None,
+                image: None,
+                ubi: None,
+                sub: None,
+                dts: None,
+                limit: Some(format!(
+                    "the parts from offset {offset} on are not shown: {why}"
+                )),
+            });
+            break;
+        }
+        out.push(part_tree(bw, data, part, depth, budget));
+    }
+    out
 }
 
 fn add_dir(tree: &mut Tree, parent: usize, of: usize) -> usize {
@@ -550,26 +585,33 @@ fn new_dir(of: usize, meta: Option<FsMeta>) -> Kind {
 
 /// Directory node for `path` inside an image, made (with its parents) if
 /// the image has no entry for it: tar and cpio archives often list only
-/// files.
+/// files. `dirs` maps (directory node, name in the image) to the node of
+/// that subdirectory, which may be shown under another name.
 fn ensure_dir(
     tree: &mut Tree,
-    dirs: &mut HashMap<Vec<u8>, usize>,
+    dirs: &mut HashMap<(usize, Vec<u8>), usize>,
     image: usize,
+    root: usize,
     path: &[u8],
 ) -> usize {
-    if let Some(&d) = dirs.get(path) {
-        return d;
+    let mut d = root;
+    for name in path.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+        let key = (d, name.to_vec());
+        d = match dirs.get(&key) {
+            Some(&sub) => sub,
+            None => {
+                let sub = match tree.child(d, name) {
+                    Some(c) if matches!(tree.nodes[c].kind, Kind::Dir { .. }) => c,
+                    _ => {
+                        let shown = tree.free_name(d, name);
+                        tree.add(d, shown, new_dir(image, None))
+                    }
+                };
+                dirs.insert(key, sub);
+                sub
+            }
+        };
     }
-    let (parent_path, name) = split_path(path);
-    let parent = ensure_dir(tree, dirs, image, parent_path);
-    let d = match tree.child(parent, name) {
-        Some(c) if matches!(tree.nodes[c].kind, Kind::Dir { .. }) => c,
-        _ => {
-            let shown = tree.free_name(parent, name);
-            tree.add(parent, shown, new_dir(image, None))
-        }
-    };
-    dirs.insert(path.to_vec(), d);
     d
 }
 
@@ -584,18 +626,22 @@ fn split_path(path: &[u8]) -> (&[u8], &[u8]) {
 fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, stats: &mut Stats) {
     stats.images += 1;
     let format = img.format;
-    // image path -> directory node
-    let mut dirs: HashMap<Vec<u8>, usize> = HashMap::from([(Vec::new(), dir)]);
+    let mut dirs = HashMap::new();
     for p in &img.problems {
         problem(tree, stats, dir, None, false, p.clone());
     }
     let mut problems = img.problems;
+    if let Some(why) = img.stopped {
+        stats.fs_omitted += 1;
+        problem(tree, stats, dir, None, true, why.clone());
+        problems.push(why);
+    }
     for e in img.entries {
         let shown_path = String::from_utf8_lossy(&e.path).into_owned();
         let kind = match e.kind {
             image::EntryKind::Dir => {
                 // the root, or a directory made before its own entry came
-                let d = ensure_dir(tree, &mut dirs, image, &e.path);
+                let d = ensure_dir(tree, &mut dirs, image, dir, &e.path);
                 if let Kind::Dir { meta, .. } = &mut tree.nodes[d].kind {
                     *meta = Some(e.meta);
                 }
@@ -649,7 +695,7 @@ fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, st
             continue;
         }
         let (parent_path, name) = split_path(&e.path);
-        let parent = ensure_dir(tree, &mut dirs, image, parent_path);
+        let parent = ensure_dir(tree, &mut dirs, image, dir, parent_path);
         // Names that differ only in case collide on macOS, and archives may
         // hold a path twice: rename, never drop.
         let shown = tree.free_name(parent, name);
@@ -823,6 +869,9 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                 description: p.description,
             },
         );
+        if let Some(why) = pt.limit {
+            problem(tree, stats, slice, None, true, why);
+        }
         if let Some(sub) = pt.sub.filter(|s| !s.is_empty()) {
             let d = add_dir(tree, dir, slice);
             attach(tree, d, slice, sub, stats);
@@ -890,10 +939,10 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
         }
         match pt.image {
             None => {}
-            Some(Err(e)) => {
+            Some(Err(f)) => {
                 stats.images_failed += 1;
-                let msg = format!("could not read it as {}: {e}", p.name);
-                problem(tree, stats, slice, None, false, msg.clone());
+                let msg = format!("could not read it as {}: {}", p.name, f.message);
+                problem(tree, stats, slice, None, f.limit, msg.clone());
                 let mut name = slice_name.as_bytes().to_vec();
                 name.extend_from_slice(b".unpack_error.txt");
                 let name = tree.free_name(dir, &name);

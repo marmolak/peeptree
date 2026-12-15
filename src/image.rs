@@ -38,26 +38,158 @@ pub struct Image {
     /// What went wrong while reading, when the entries read before it are
     /// still worth showing (a truncated archive).
     pub problems: Vec<String>,
+    /// Why reading stopped early because of the memory limit, if it did.
+    pub stopped: Option<String>,
+}
+
+/// Paths inside an image longer than this, in bytes, are not shown (Linux's
+/// PATH_MAX; real images stay far below it).
+pub const MAX_PATH_LEN: usize = 4096;
+/// Nor are paths with more components than this.
+pub const MAX_PATH_DEPTH: usize = 256;
+/// Nor symlinks with a longer target.
+pub const MAX_LINK_LEN: usize = 4096;
+/// Memory an entry takes besides its path and data: the entry, its node in
+/// the view and its place in the directory index (measured: under 400
+/// bytes).
+pub const ENTRY_COST: u64 = 512;
+/// Memory a directory the view makes above an entry takes. Each component
+/// of a path is paid for, as the archive may not list its directories.
+pub const DIR_COST: u64 = 256;
+
+/// Why a path is not shown.
+#[derive(Debug, PartialEq, Eq)]
+pub enum BadPath {
+    /// It has `..` and would reach outside the image's directory.
+    Outside(String),
+    /// Longer or deeper than the limits above.
+    TooLong(String),
 }
 
 /// A path inside an image made relative and plain: no leading `/` or `./`,
 /// no `.` or empty components. A path with `..` would reach outside the
-/// image's directory and is refused.
-pub fn clean_path(raw: &[u8]) -> Result<Vec<u8>, String> {
+/// image's directory and is refused, and so is one longer than
+/// [`MAX_PATH_LEN`] or deeper than [`MAX_PATH_DEPTH`].
+pub fn clean_path(raw: &[u8]) -> Result<Vec<u8>, BadPath> {
+    let shown = || String::from_utf8_lossy(&raw[..raw.len().min(200)]).into_owned();
     let mut parts: Vec<&[u8]> = Vec::new();
+    let mut len = 0;
     for c in raw.split(|&b| b == b'/') {
         match c {
             b"" | b"." => {}
             b".." => {
-                return Err(format!(
+                return Err(BadPath::Outside(format!(
                     "{}: path leads outside the archive",
-                    String::from_utf8_lossy(raw)
-                ))
+                    shown()
+                )))
             }
-            c => parts.push(c),
+            c => {
+                len += c.len() + 1;
+                if parts.len() == MAX_PATH_DEPTH {
+                    return Err(BadPath::TooLong(format!(
+                        "{}...: path has more than {MAX_PATH_DEPTH} components (not shown)",
+                        shown()
+                    )));
+                }
+                if len > MAX_PATH_LEN + 1 {
+                    return Err(BadPath::TooLong(format!(
+                        "{}...: path is longer than {MAX_PATH_LEN} bytes (not shown)",
+                        shown()
+                    )));
+                }
+                parts.push(c);
+            }
         }
     }
     Ok(parts.join(&b'/'))
+}
+
+/// A symlink to `target`, unless the target is too long to be one.
+pub fn symlink(target: &[u8]) -> EntryKind {
+    if target.len() > MAX_LINK_LEN {
+        EntryKind::OverLimit(format!(
+            "symlink target of {} bytes, longer than {MAX_LINK_LEN} (not shown)",
+            target.len()
+        ))
+    } else {
+        EntryKind::Symlink(target.to_vec())
+    }
+}
+
+/// Collects the entries of an image as a parser reads them, paying for the
+/// memory of each from the --unpack budget (`take`) before it is kept: a
+/// small archive must not fill memory with entries that hold no data. When
+/// the budget is used up, no more entries are kept and the parser should
+/// stop ([`Builder::stopped`]).
+pub struct Builder<T> {
+    pub entries: Vec<Entry>,
+    pub problems: Vec<String>,
+    stopped: Option<String>,
+    take: T,
+}
+
+impl<T: FnMut(u64) -> Result<(), String>> Builder<T> {
+    pub fn new(take: T) -> Self {
+        Builder {
+            entries: Vec::new(),
+            problems: Vec::new(),
+            stopped: None,
+            take,
+        }
+    }
+
+    /// Ask for `n` bytes of file data.
+    pub fn take(&mut self, n: u64) -> Result<(), String> {
+        (self.take)(n)
+    }
+
+    /// Whether the budget ran out: the parser should read no further.
+    pub fn stopped(&self) -> bool {
+        self.stopped.is_some()
+    }
+
+    /// Add the entry stored at `raw` (cleaned here). Returns whether it was
+    /// added; it is not when reading has stopped, or stops now.
+    pub fn push(&mut self, raw: &[u8], meta: Meta, kind: EntryKind) -> bool {
+        if self.stopped.is_some() {
+            return false;
+        }
+        let (path, kind) = match clean_path(raw) {
+            Ok(path) => (path, kind),
+            // keep only the start of a path that is not shown
+            Err(BadPath::Outside(why)) => (shorten(raw), EntryKind::Omitted(why)),
+            Err(BadPath::TooLong(why)) => (shorten(raw), EntryKind::OverLimit(why)),
+        };
+        let dirs = path.iter().filter(|&&b| b == b'/').count() as u64;
+        let link = match &kind {
+            EntryKind::Symlink(t) => t.len() as u64,
+            _ => 0,
+        };
+        let cost = ENTRY_COST + DIR_COST * dirs + 2 * path.len() as u64 + link;
+        if let Err(why) = (self.take)(cost) {
+            self.stopped = Some(format!(
+                "{why}: reading stopped at entry {} ({}); the entries after it are not shown",
+                self.entries.len() + 1,
+                String::from_utf8_lossy(&path)
+            ));
+            return false;
+        }
+        self.entries.push(Entry { path, meta, kind });
+        true
+    }
+
+    pub fn finish(self, format: String) -> Image {
+        Image {
+            format,
+            entries: self.entries,
+            problems: self.problems,
+            stopped: self.stopped,
+        }
+    }
+}
+
+fn shorten(raw: &[u8]) -> Vec<u8> {
+    raw[..raw.len().min(MAX_PATH_LEN)].to_vec()
 }
 
 /// Split the file type bits of a Unix mode (as in cpio and tar) into what
@@ -82,6 +214,63 @@ mod tests {
         assert_eq!(clean_path(b"./etc/passwd").unwrap(), b"etc/passwd");
         assert_eq!(clean_path(b"/etc//config/").unwrap(), b"etc/config");
         assert_eq!(clean_path(b".").unwrap(), b"");
-        assert!(clean_path(b"etc/../../x").is_err());
+        assert!(matches!(
+            clean_path(b"etc/../../x"),
+            Err(BadPath::Outside(_))
+        ));
+    }
+
+    #[test]
+    fn deep_and_long_paths_are_refused() {
+        let deep = "a/".repeat(MAX_PATH_DEPTH) + "f";
+        assert!(matches!(
+            clean_path(deep.as_bytes()),
+            Err(BadPath::TooLong(_))
+        ));
+        let ok = "a/".repeat(MAX_PATH_DEPTH - 1) + "f";
+        assert_eq!(clean_path(ok.as_bytes()).unwrap(), ok.as_bytes());
+        let long = "x".repeat(MAX_PATH_LEN + 1);
+        assert!(matches!(
+            clean_path(long.as_bytes()),
+            Err(BadPath::TooLong(_))
+        ));
+        assert!(clean_path("x".repeat(MAX_PATH_LEN).as_bytes()).is_ok());
+        // a huge path is refused without being split up whole
+        let huge = "a/".repeat(10_000_000);
+        assert!(matches!(
+            clean_path(huge.as_bytes()),
+            Err(BadPath::TooLong(_))
+        ));
+    }
+
+    #[test]
+    fn entries_are_paid_for_and_stop_at_the_limit() {
+        let mut left = 3 * ENTRY_COST;
+        let mut b = Builder::new(|n: u64| {
+            left = left.checked_sub(n).ok_or("used up")?;
+            Ok(())
+        });
+        let meta = Meta::default();
+        assert!(b.push(b"a", meta, EntryKind::Dir));
+        assert!(b.push(b"b", meta, EntryKind::Dir));
+        // a/b/c pays for its two directories too
+        assert!(!b.push(b"a/b/c", meta, EntryKind::Dir));
+        assert!(b.stopped());
+        assert!(!b.push(b"d", meta, EntryKind::Dir));
+        let img = b.finish("test".into());
+        assert_eq!(img.entries.len(), 2);
+        assert!(img
+            .stopped
+            .unwrap()
+            .contains("reading stopped at entry 3 (a/b/c)"));
+    }
+
+    #[test]
+    fn long_symlink_targets_are_not_kept() {
+        assert!(matches!(symlink(b"/bin/busybox"), EntryKind::Symlink(_)));
+        assert!(matches!(
+            symlink(&[b'x'; MAX_LINK_LEN + 1]),
+            EntryKind::OverLimit(_)
+        ));
     }
 }

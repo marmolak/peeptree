@@ -198,8 +198,16 @@ ax53.bin.unpacked/
     at most `--unpack-max-mib` at a time (more files wait).
   - xz and LZMA decoders may use at most `--unpack-max-mib`, and no less than
     128 MiB, for their dictionary; a stream needing more is refused as a limit.
-  - Not counted: the names and metadata of the entries `--unpack` adds, and
-    the `.dts` text of device trees. Peak memory is thus about
+  - Entries cost memory even without data, so an archive of millions of
+    empty files cannot fill memory either: every entry of an image or
+    archive, and every part, pays from the same budget for its node and
+    name (512 bytes plus twice its path, plus 256 bytes for each directory
+    above it, more than they take). When the budget runs out, the rest of the
+    archive is not read, or the rest of the data is one part not looked
+    into, and this is reported as a limit. A SquashFS image pays for all
+    its files and directories, by the count in its header, before it is
+    opened, as the library that reads it holds them all at once.
+  - Not counted: the `.dts` text of device trees. Peak memory is thus about
     `--unpack-mem-mib` + `--unpack-max-mib` + the decoders, plus the list of
     files.
 - binwalk sizes a part it cannot measure up to the next part it trusts; parts
@@ -214,7 +222,9 @@ ax53.bin.unpacked/
   sysupgrade images and configuration backups) are opened the same way.
   Hard links get the data of the file they link to (in cpio, a file is its
   device and inode together); directories an archive does not list are made
-  for the files in them; paths with `..` are not shown. A damaged or cut-off
+  for the files in them; paths with `..` are not shown, and neither are
+  paths longer than 4096 bytes or deeper than 256 directories, nor symbolic
+  links to a target longer than 4096 bytes (these count as limits). A damaged or cut-off
   archive shows what was read before the damage. The checksums of the cpio
   `crc` format are verified; a file that does not match is shown as stored
   and reported as an error.

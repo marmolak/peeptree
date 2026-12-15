@@ -366,3 +366,124 @@ fn a_panicking_parser_is_an_error_of_its_file() {
     assert!(e.contains("changed"), "{e}");
     std::fs::remove_file(&path).unwrap();
 }
+
+/// A tree with an empty `.unpacked` directory to attach an image to.
+fn image_dir() -> (Tree, usize) {
+    let mut tree = Tree::new(false);
+    let dir = tree.add(ROOT, "x.unpacked".into(), new_dir(ROOT, None));
+    (tree, dir)
+}
+
+#[test]
+fn a_very_deep_path_is_a_limit_not_a_crash() {
+    // 50,000 levels: this used to overflow the stack (and take memory
+    // quadratic in the depth) while the view made the directories.
+    let name = "a/".repeat(50_000) + "f";
+    let mut archive = cpio::tests::newc(&name, 0o100644, 1, 1, b"x");
+    archive.extend(cpio::tests::newc("ok", 0o100644, 2, 1, b"y"));
+    archive.extend(cpio::tests::newc("TRAILER!!!", 0, 0, 1, b""));
+    let img = cpio::read(&archive, free).unwrap();
+    assert!(
+        matches!(&img.entries[0].kind, image::EntryKind::OverLimit(why)
+        if why.contains("more than 256 components"))
+    );
+    assert!(img.entries[0].path.len() <= image::MAX_PATH_LEN);
+    let (mut tree, dir) = image_dir();
+    let mut stats = Stats::default();
+    attach_image(&mut tree, dir, ROOT, img, &mut stats);
+    assert!(tree.child(dir, b"ok").is_some());
+    assert_eq!(stats.problems.len(), 1);
+    assert!(stats.problems[0].limit);
+}
+
+#[test]
+fn directories_are_made_without_recursion() {
+    // deeper than the limit allows, to show depth costs no stack
+    let (mut tree, dir) = image_dir();
+    let mut dirs = HashMap::new();
+    let path = "d/".repeat(200_000);
+    let d = ensure_dir(&mut tree, &mut dirs, ROOT, dir, path.as_bytes());
+    assert_eq!(tree.path(d).len(), "x.unpacked/".len() + path.len() - 1);
+    // the second time, the same node, and nothing new
+    let n = tree.nodes.len();
+    assert_eq!(
+        ensure_dir(&mut tree, &mut dirs, ROOT, dir, path.as_bytes()),
+        d
+    );
+    assert_eq!(tree.nodes.len(), n);
+}
+
+#[test]
+fn a_directory_renamed_for_a_file_is_found_again() {
+    let (mut tree, dir) = image_dir();
+    let mut dirs = HashMap::new();
+    let file = Kind::Note {
+        container: ROOT,
+        text: String::new(),
+    };
+    tree.add(dir, "etc".into(), file);
+    let a = ensure_dir(&mut tree, &mut dirs, ROOT, dir, b"etc/init.d");
+    let b = ensure_dir(&mut tree, &mut dirs, ROOT, dir, b"etc/init.d");
+    assert_eq!(a, b);
+    assert_ne!(tree.nodes[tree.nodes[a].parent].name, "etc");
+}
+
+#[test]
+fn empty_entries_are_paid_for() {
+    // entries without data used to cost the budget nothing
+    let mut archive = Vec::new();
+    for i in 0..10_000u32 {
+        archive.extend(cpio::tests::newc(
+            &format!("d/{i:05}"),
+            0o100644,
+            i + 2,
+            1,
+            b"",
+        ));
+    }
+    archive.extend(cpio::tests::newc("TRAILER!!!", 0, 0, 1, b""));
+    let budget = Budget::new(1 << 20, 1 << 20);
+    let img = cpio::read(&archive, |n| budget.take(n)).unwrap();
+    let per_entry = image::ENTRY_COST + image::DIR_COST + 2 * 7;
+    assert_eq!(img.entries.len() as u64, (1 << 20) / per_entry);
+    let why = img.stopped.as_deref().unwrap();
+    assert!(
+        why.contains("--unpack-mem-mib") && why.contains("reading stopped"),
+        "{why}"
+    );
+    let (mut tree, dir) = image_dir();
+    let mut stats = Stats::default();
+    attach_image(&mut tree, dir, ROOT, img, &mut stats);
+    assert_eq!(stats.problems.len(), 1);
+    assert!(stats.problems[0].limit);
+    let d = tree.child(dir, b"d").unwrap();
+    let Kind::Dir { children, .. } = &tree.nodes[d].kind else {
+        panic!()
+    };
+    assert_eq!(children.len() as u64, (1 << 20) / per_entry);
+    assert!(tree.child(dir, NOT_SHOWN.as_bytes()).is_some());
+}
+
+#[test]
+fn parts_are_paid_for() {
+    // the gzip test data many times over: every copy is a part
+    let gz: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xcb, 0x48, 0xcd, 0xc9, 0xc9,
+        0xe7, 0x02, 0x00, 0x20, 0x30, 0x3a, 0x36, 0x06, 0x00, 0x00, 0x00,
+    ];
+    let mut data = Vec::new();
+    for _ in 0..50 {
+        data.extend_from_slice(gz);
+        data.extend_from_slice(&[0; 6]);
+    }
+    let bw = binwalk::Binwalk::new();
+    let all = analyze(&bw, &data, 0, &Budget::new(1 << 20, 1 << 30));
+    assert!(all.len() >= 50, "{}", all.len());
+    // room for ten parts and their small outputs
+    let budget = Budget::new(1 << 20, 10 * image::ENTRY_COST + 100);
+    let some = analyze(&bw, &data, 0, &budget);
+    assert!(some.len() < all.len());
+    let last = some.last().unwrap();
+    assert!(last.limit.as_deref().unwrap().contains("are not shown"));
+    assert_eq!(last.part.offset + last.part.len, data.len() as u64);
+}
