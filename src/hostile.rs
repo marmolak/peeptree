@@ -135,12 +135,11 @@ fn tar() {
 fn fit() {
     let sample = fit::tests::sample(b"KERNELDATA", b"RAMDISK");
     survives("fit", &sample, 5000, |d| {
-        if let Ok(images) = fit::images(d) {
-            for i in images {
+        if let Ok(f) = fit::images(d, &mut free) {
+            for i in f.images {
                 assert!(i.offset.checked_add(i.len).unwrap() <= d.len() as u64);
             }
         }
-        let _ = fit::extent(d);
         let _ = fit::to_dts(d, free, 1 << 30);
     });
 }
@@ -501,10 +500,22 @@ fn parts_are_paid_for_before_any_is_looked_into() {
         data.extend_from_slice(&[0; 6]);
     }
     let bw = binwalk::Binwalk::new();
-    let n = parts(&bw, &data).len() as u64;
-    // room for the parts and nothing else: all are shown (what is found in
-    // them is not), none is cut off by the decompression of those before it
-    let budget = Budget::new(1 << 20, n * image::ENTRY_COST);
+    // what binwalk's results take for a while, and what the parts take
+    let mut scratch = 0;
+    let found = parts(&bw, &data, &mut |c| {
+        scratch += c;
+        Ok(())
+    })
+    .parts;
+    let n = found.len() as u64;
+    let kept: u64 = found
+        .iter()
+        .map(|p| image::ENTRY_COST + p.description.len() as u64)
+        .sum();
+    // room for that and nothing else (the parts take the place of the
+    // results): all parts are shown (what is found in them is not), none
+    // is cut off by the decompression of those before it
+    let budget = Budget::new(1 << 20, scratch.max(kept));
     let got = analyze(&bw, &data, 0, &budget);
     assert_eq!(got.len() as u64, n);
     assert!(got.iter().all(|p| p.limit.is_none()));
@@ -553,4 +564,46 @@ fn names_longer_than_name_max_are_shortened() {
     assert_eq!(detail(f), &format!("path in the image: {path}"));
     let etc = tree.child(dir, b"etc").unwrap();
     assert_eq!(detail(tree.child(etc, b"passwd").unwrap()), "");
+}
+
+#[test]
+fn binwalk_stops_when_its_results_cannot_be_paid_for() {
+    let gz: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xcb, 0x48, 0xcd, 0xc9, 0xc9,
+        0xe7, 0x02, 0x00, 0x20, 0x30, 0x3a, 0x36, 0x06, 0x00, 0x00, 0x00,
+    ];
+    let mut data = Vec::new();
+    for _ in 0..1000 {
+        data.extend_from_slice(gz);
+        data.extend_from_slice(&[0; 6]);
+    }
+    let bw = binwalk::Binwalk::new();
+    // room for about ten results
+    let mut left = 10 * (RESULT_COST + 100);
+    let found = parts(&bw, &data, &mut |n| {
+        left = left.checked_sub(n).ok_or("used up")?;
+        Ok(())
+    });
+    let (at, why) = found.stopped.unwrap();
+    assert_eq!(why, "used up");
+    let results = found.parts.iter().filter(|p| p.name == "gzip").count();
+    assert!((1..=10).contains(&results), "{results}");
+    // nothing past where binwalk stopped
+    assert!(found.parts.iter().all(|p| p.offset + p.len <= at));
+    // in the view: the rest is one part, reported as a limit, and the
+    // scratch budget is given back
+    let budget = Budget::new(1 << 20, 20_000);
+    let tree = analyze(&bw, &data, 0, &budget);
+    let last = tree.last().unwrap();
+    // (where binwalk stopped, or before, where paying for parts ran out)
+    assert!(last.limit.as_deref().unwrap().contains("are not shown"));
+    assert_eq!(tree.iter().filter(|p| p.limit.is_some()).count(), 1);
+    assert_eq!(last.part.offset + last.part.len, data.len() as u64);
+    // (the rest part itself is not paid for)
+    let kept: u64 = tree[..tree.len() - 1]
+        .iter()
+        .map(|p| image::ENTRY_COST + p.part.description.len() as u64)
+        .sum();
+    let left = budget.left.load(Relaxed);
+    assert!(left + kept <= 20_000, "{left} + {kept}");
 }

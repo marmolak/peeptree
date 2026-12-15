@@ -29,7 +29,21 @@ pub struct Part {
     /// A name of its own, e.g. the node name of an image inside a FIT;
     /// otherwise the part is named by its offset.
     pub label: Option<String>,
+    /// For a device tree binwalk found: its images when it is a FIT, read
+    /// once when the part was measured (None: not read yet).
+    pub fit: Option<Result<Vec<fit::FitImage>, fit::Refused>>,
 }
+
+/// What binwalk found in some data, and where it was stopped, and why,
+/// when its results ran out of memory budget.
+pub struct Scanned {
+    pub parts: Vec<Part>,
+    pub stopped: Option<(u64, String)>,
+}
+
+/// Memory a binwalk result takes while the parts are made of it (the
+/// result, its part and a gap), besides its texts.
+const RESULT_COST: u64 = image::ENTRY_COST;
 
 /// Usual file extensions for binwalk's signature names, so that other tools
 /// recognise a part. Signatures whose name is a fine extension already
@@ -83,6 +97,7 @@ fn gap(offset: u64, bytes: &[u8]) -> Part {
         name: name.into(),
         description,
         label: None,
+        fit: None,
     }
 }
 
@@ -163,13 +178,36 @@ fn read_all(found: &Found) -> io::Result<Vec<u8>> {
 /// The embedded parts binwalk finds in `data`, plus the gaps between them,
 /// sorted by offset. Nothing when binwalk finds nothing, or only one part
 /// covering the whole file that cannot be decompressed or opened (it would
-/// say nothing new).
-pub fn parts(binwalk: &binwalk::Binwalk, data: &[u8]) -> Vec<Part> {
-    let total = data.len() as u64;
+/// say nothing new). Every result is paid for with `take` before binwalk
+/// keeps it, and every FIT image before it is read; when `take` says no,
+/// binwalk stops there, and the rest of the data is not split up.
+pub fn parts(
+    binwalk: &binwalk::Binwalk,
+    data: &[u8],
+    take: &mut dyn FnMut(u64) -> Result<(), String>,
+) -> Scanned {
+    let mut why = None;
+    let (results, stopped_at) = binwalk.scan_while(data, &mut |r| {
+        let cost = RESULT_COST + (r.name.len() + r.description.len()) as u64;
+        match take(cost) {
+            Ok(()) => true,
+            Err(e) => {
+                why = Some(e);
+                false
+            }
+        }
+    });
+    let stopped = stopped_at.map(|at| {
+        (
+            at as u64,
+            why.unwrap_or_else(|| "the memory limit for --unpack is used up".into()),
+        )
+    });
+    // what was scanned: the parts end there, and the rest is not split up
+    let total = stopped.as_ref().map_or(data.len() as u64, |s| s.0);
     // binwalk itself sizes a part it cannot measure up to the next part it
     // trusts, so only the end of the data is left to clip.
-    let mut parts: Vec<Part> = binwalk
-        .scan(data)
+    let mut parts: Vec<Part> = results
         .into_iter()
         .filter(|r| (r.offset as u64) < total)
         .map(|r| {
@@ -188,25 +226,33 @@ pub fn parts(binwalk: &binwalk::Binwalk, data: &[u8]) -> Vec<Part> {
                 name: r.name,
                 description,
                 label: None,
+                fit: None,
             }
         })
         .collect();
     parts.sort_by_key(|p| p.offset);
     // A FIT's images may lie after its device tree, which is all binwalk
-    // measures: the part covers them too.
+    // measures: the part covers them too. They are read once, here.
     for p in parts.iter_mut().filter(|p| p.name == "dtb") {
-        if let Some(end) = fit::extent(&data[p.offset as usize..]) {
-            p.len = p.len.max(end.min(total - p.offset));
+        let fit = fit::images(&data[p.offset as usize..total as usize], take);
+        if let Ok(f) = &fit {
+            p.len = p.len.max(f.extent().min(total - p.offset));
         }
+        p.fit = Some(fit.map(|f| f.images));
     }
     let whole = parts.len() == 1 && parts[0].offset == 0 && parts[0].len == total;
     let opens = |name: &str| {
         decode::Method::for_signature(name).is_some()
             || matches!(name, "squashfs" | "cpio" | "tarball" | "ubi")
     };
-    let is_fit = |p: &Part| p.name == "dtb" && fit::images(&data[p.offset as usize..]).is_ok();
-    if parts.is_empty() || (whole && !opens(&parts[0].name) && !is_fit(&parts[0])) {
-        return Vec::new();
+    let is_fit = |p: &Part| matches!(&p.fit, Some(Ok(_)));
+    if stopped.is_none()
+        && (parts.is_empty() || (whole && !opens(&parts[0].name) && !is_fit(&parts[0])))
+    {
+        return Scanned {
+            parts: Vec::new(),
+            stopped: None,
+        };
     }
     // Parts may overlap or nest; a gap is what no part covers.
     let mut gaps = Vec::new();
@@ -218,11 +264,11 @@ pub fn parts(binwalk: &binwalk::Binwalk, data: &[u8]) -> Vec<Part> {
         covered = covered.max(p.offset + p.len);
     }
     if covered < total {
-        gaps.push(gap(covered, &data[covered as usize..]));
+        gaps.push(gap(covered, &data[covered as usize..total as usize]));
     }
     parts.extend(gaps);
     parts.sort_by_key(|p| p.offset);
-    parts
+    Scanned { parts, stopped }
 }
 
 /// File name of a part: `0x0023AD30.squashfs`, `0x00001000.gzip.gz`. The
@@ -290,6 +336,7 @@ fn fit_parts(images: Vec<fit::FitImage>) -> Vec<Part> {
                 name: name.into(),
                 description: i.description,
                 label: Some(i.name),
+                fit: None,
             }
         })
         .collect()
@@ -360,6 +407,21 @@ impl Budget {
         }
     }
 
+    /// Give back `n` bytes taken for memory that is freed again.
+    fn give(&self, n: u64) {
+        self.left.fetch_add(n, Relaxed);
+    }
+
+    /// Memory for what is made only on the way (binwalk's results, the
+    /// records of FIT images): taken from the budget like the rest, and
+    /// given back when the guard goes, as by then it is freed.
+    fn scratch(&self) -> Scratch<'_> {
+        Scratch {
+            budget: self,
+            held: std::cell::Cell::new(0),
+        }
+    }
+
     /// Reserve `n` bytes for one file, or say why not. Checking and
     /// reserving are one atomic step, so threads cannot overdraw together.
     fn take(&self, n: u64) -> Result<(), String> {
@@ -383,6 +445,40 @@ impl Budget {
                 Err(now) => left = now,
             }
         }
+    }
+}
+
+/// Budget taken for a while; see [`Budget::scratch`].
+struct Scratch<'a> {
+    budget: &'a Budget,
+    held: std::cell::Cell<u64>,
+}
+
+impl Scratch<'_> {
+    fn take(&self, n: u64) -> Result<(), String> {
+        self.budget.take(n)?;
+        self.held.set(self.held.get() + n);
+        Ok(())
+    }
+
+    /// Pay `n` bytes for good, from what is held first: the parts made of
+    /// binwalk's results take the memory the results took.
+    fn keep(&self, n: u64) -> Result<(), String> {
+        let held = self.held.get();
+        if held >= n {
+            self.held.set(held - n);
+            Ok(())
+        } else {
+            self.budget.take(n - held)?;
+            self.held.set(0);
+            Ok(())
+        }
+    }
+}
+
+impl Drop for Scratch<'_> {
+    fn drop(&mut self) {
+        self.budget.give(self.held.get());
     }
 }
 
@@ -455,24 +551,64 @@ fn bytes_of<'a>(data: &'a [u8], part: &Part) -> &'a [u8] {
 /// Find the parts of `data`, decompress those that are compressed and look
 /// into the result the same way.
 fn analyze(bw: &binwalk::Binwalk, data: &[u8], depth: u32, budget: &Budget) -> Vec<PartTree> {
-    let parts = parts(bw, data);
+    // binwalk's results and FIT records are paid for until the parts made
+    // of them are (paid_parts)
+    let scratch = budget.scratch();
+    let Scanned { mut parts, stopped } = parts(bw, data, &mut |n| scratch.take(n));
     // Data that is one FIT and nothing else (a UBI kernel volume, a .itb
     // file): its images are the parts, without a level for the FIT itself.
-    if let [p] = parts.as_slice() {
-        if p.name == "dtb" && p.offset == 0 && p.len == data.len() as u64 {
-            if let Ok(images) = fit::images(data) {
-                return paid_parts(bw, data, fit_parts(images), depth + 1, budget);
-            }
+    let mut out = match parts.as_mut_slice() {
+        [p] if p.name == "dtb"
+            && p.offset == 0
+            && p.len == data.len() as u64
+            && matches!(p.fit, Some(Ok(_))) =>
+        {
+            let Some(Ok(images)) = p.fit.take() else {
+                unreachable!()
+            };
+            paid_parts(bw, data, fit_parts(images), depth + 1, budget, &scratch)
         }
+        _ => paid_parts(bw, data, parts, depth, budget, &scratch),
+    };
+    // (unless paying for the parts already ran out, leaving a rest)
+    if let Some((offset, why)) = stopped.filter(|_| out.last().is_none_or(|p| p.limit.is_none())) {
+        out.push(rest_part(
+            data,
+            offset,
+            format!("binwalk stopped at offset {offset}: {why}"),
+        ));
     }
-    paid_parts(bw, data, parts, depth, budget)
+    out
+}
+
+/// What is left of `data` from `offset`, not looked into, and why.
+fn rest_part(data: &[u8], offset: u64, why: String) -> PartTree {
+    let len = data.len() as u64 - offset.min(data.len() as u64);
+    PartTree {
+        part: Part {
+            offset,
+            len,
+            name: "unknown".into(),
+            description: format!("{len} bytes not looked into: {why}"),
+            label: None,
+            fit: None,
+        },
+        decoded: None,
+        image: None,
+        ubi: None,
+        sub: None,
+        dts: None,
+        limit: Some(format!(
+            "the parts from offset {offset} on are not shown: {why}"
+        )),
+    }
 }
 
 /// What can be made of one part of `data`.
 fn part_tree(
     bw: &binwalk::Binwalk,
     data: &[u8],
-    part: Part,
+    mut part: Part,
     depth: u32,
     budget: &Budget,
 ) -> PartTree {
@@ -505,17 +641,34 @@ fn part_tree(
                 .collect(),
         })
     });
-    // A FIT shows its images; an uncompressed one is scanned as is.
-    let fit_images = (part.name == "dtb").then(|| fit::images(input));
+    // A FIT shows its images (read when the part was measured, or now for
+    // a device tree inside a FIT); an uncompressed one is scanned as is.
+    let scratch = budget.scratch();
+    let fit_images = (part.name == "dtb").then(|| {
+        part.fit
+            .take()
+            .unwrap_or_else(|| fit::images(input, &mut |n| scratch.take(n)).map(|f| f.images))
+    });
+    let mut limit = None;
     let sub = match (part.name.as_str(), fit_images) {
-        ("dtb", Some(Ok(imgs))) if depth < MAX_DEPTH => {
-            Some(paid_parts(bw, input, fit_parts(imgs), depth + 1, budget))
+        ("dtb", Some(Ok(imgs))) if depth < MAX_DEPTH => Some(paid_parts(
+            bw,
+            input,
+            fit_parts(imgs),
+            depth + 1,
+            budget,
+            &scratch,
+        )),
+        ("dtb", Some(Err(r))) if r.limit => {
+            limit = Some(format!("not read as a FIT: {}", r.message));
+            None
         }
         ("fit_data", _) if depth < MAX_DEPTH => Some(analyze(bw, input, depth + 1, budget)),
         _ => None,
     };
+    drop(scratch);
     // A plain device tree (not a FIT) gets its source text.
-    let dts = (part.name == "dtb" && sub.is_none())
+    let dts = (part.name == "dtb" && sub.is_none() && limit.is_none())
         .then(|| fit::to_dts(input, |n| budget.take(n), budget.per_stream as usize));
     PartTree {
         part,
@@ -524,47 +677,37 @@ fn part_tree(
         ubi,
         sub,
         dts,
-        limit: None,
+        limit,
     }
 }
 
 /// The parts of `data` that can be shown, each paid for from the budget
-/// (a node in the view takes memory even when it holds no data of its
-/// own), all of them as soon as the list exists, before any is looked
-/// into. When the budget runs out, what is left from the first part not
-/// paid for is one part that is not looked into.
+/// (its node in the view and its texts take memory even when it holds no
+/// data of its own), all of them as soon as the list exists, before any is
+/// looked into. When the budget runs out, what is left from the first part
+/// not paid for is one part that is not looked into. They are paid for from
+/// `scratch` first, which holds what the list was made from.
 fn paid_parts(
     bw: &binwalk::Binwalk,
     data: &[u8],
     mut parts: Vec<Part>,
     depth: u32,
     budget: &Budget,
+    scratch: &Scratch,
 ) -> Vec<PartTree> {
+    let cost = |p: &Part| {
+        image::ENTRY_COST + (p.description.len() + p.label.as_ref().map_or(0, |l| l.len())) as u64
+    };
+    let unpaid = parts
+        .iter()
+        .enumerate()
+        .find_map(|(i, p)| scratch.keep(cost(p)).err().map(|e| (i, e)));
     let mut rest = None;
-    let unpaid =
-        (0..parts.len()).find_map(|i| budget.take(image::ENTRY_COST).err().map(|e| (i, e)));
     if let Some((i, why)) = unpaid {
         let offset = parts[i].offset;
         parts.truncate(i);
         parts.shrink_to_fit();
-        let len = data.len() as u64 - offset.min(data.len() as u64);
-        rest = Some(PartTree {
-            part: Part {
-                offset,
-                len,
-                name: "unknown".into(),
-                description: format!("{len} bytes not looked into: {why}"),
-                label: None,
-            },
-            decoded: None,
-            image: None,
-            ubi: None,
-            sub: None,
-            dts: None,
-            limit: Some(format!(
-                "the parts from offset {offset} on are not shown: {why}"
-            )),
-        });
+        rest = Some(rest_part(data, offset, why));
     }
     let mut out: Vec<PartTree> = parts
         .into_iter()
@@ -888,6 +1031,12 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                 stats.dts += 1;
                 let mut description =
                     "device tree source, decompiled by peeptree (as dtc -I dtb -O dts)".to_string();
+                if dts.escaped > 0 {
+                    description.push_str(&format!(
+                        "; {} names have characters DTS does not allow, written as \\xNN",
+                        dts.escaped
+                    ));
+                }
                 if let Some(why) = dts.cut {
                     description.push_str(&format!("; cut short: {why}"));
                     problem(
@@ -1167,6 +1316,7 @@ mod tests {
             name: name.into(),
             description: String::new(),
             label: None,
+            fit: None,
         };
         assert_eq!(part_name(&p(0x23AD30, "squashfs")), "0x0023AD30.squashfs");
         assert_eq!(part_name(&p(0x1000, "gzip")), "0x00001000.gzip.gz");
@@ -1196,7 +1346,7 @@ mod tests {
         let mut data = vec![0u8; 4096];
         data.extend_from_slice(gz);
         let bw = binwalk::Binwalk::new();
-        let found = parts(&bw, &data);
+        let found = parts(&bw, &data, &mut |_| Ok(())).parts;
         assert!(
             found.iter().any(|p| p.offset == 4096 && p.name == "gzip"),
             "{:?}",
@@ -1212,7 +1362,7 @@ mod tests {
         assert_eq!(found[0].description, "4096 bytes of 0x00");
         // the same gzip alone is the whole file, still shown: it can be
         // decompressed
-        assert_eq!(parts(&bw, gz).len(), 1);
+        assert_eq!(parts(&bw, gz, &mut |_| Ok(())).parts.len(), 1);
     }
 }
 

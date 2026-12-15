@@ -211,6 +211,13 @@ ax53.bin.unpacked/
   - The `.dts` text of device trees is paid for as it is written, like
     decompressed data, and is at most `--unpack-max-mib`; text cut short by
     either ends with a comment saying so, and the limit is reported.
+  - What is made only on the way is paid for too, while it exists: each
+    result binwalk finds, before binwalk keeps it (binwalk stops when the
+    budget runs out, and the rest of the data is one part not looked into,
+    reported as a limit), the nodes and properties of a device tree as they
+    are read, and the records of a FIT's images. A part made of a result
+    takes over what the result was paid. (binwalk is vendored with this one
+    change, see `vendor/binwalk/PEEPTREE.md`.)
   - Peak memory is thus about `--unpack-mem-mib` + `--unpack-max-mib` + the
     decoders, plus the list of files.
   - The static Linux binary allocates with mimalloc: musl's own malloc holds
@@ -255,10 +262,16 @@ ax53.bin.unpacked/
   model and `compatible`, memory, flash controllers and partitions,
   peripherals. Phandle references are shown as numbers.
 - Device trees and FITs are read without copying names or values, and only
-  within the structure block the header gives. A tree with more than 100,000
-  nodes or 1,000,000 properties is not read (real ones have hundreds), and
-  this counts as a limit. Text fields of FIT images in the manifest are cut
-  to 256 bytes.
+  within the structure and strings blocks the header gives (a block that
+  does not fit is refused, not stretched to the end of the data); property
+  names must end with a NUL inside the strings block, within 256 bytes. A
+  tree with more than 100,000 nodes or 1,000,000 properties is not read
+  (real ones have hundreds), and this counts as a limit. A FIT is read once
+  per part. Text fields of FIT images in the manifest are cut to 256 bytes.
+- In `.dts` text, a node or property name with characters the DTS syntax
+  does not allow (a newline, `{`, `;`, ...) is written with them as `\xNN`,
+  so the text always shows the tree's real structure; the `.dts` file's
+  description in the manifest says how many names needed it.
 - For all of these:
   - Files have the owner, permissions and modification time the image
     records (in the view without write and execute bits; the full mode is in

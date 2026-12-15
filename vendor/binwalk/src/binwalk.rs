@@ -239,7 +239,21 @@ impl Binwalk {
     /// assert!(signature_results.len() > 0);
     /// ```
     pub fn scan(&self, file_data: &[u8]) -> Vec<signatures::common::SignatureResult> {
+        self.scan_while(file_data, &mut |_| true).0
+    }
+
+    /// As [`Binwalk::scan`], asking `keep` before each signature found is
+    /// added to the results. When it says no, scanning stops; the results
+    /// so far are returned with the offset of the signature refused. (Added
+    /// for peeptree, to pay for each result from a memory budget before it
+    /// is kept.)
+    pub fn scan_while(
+        &self,
+        file_data: &[u8],
+        keep: &mut dyn FnMut(&signatures::common::SignatureResult) -> bool,
+    ) -> (Vec<signatures::common::SignatureResult>, Option<usize>) {
         const FILE_START_OFFSET: usize = 0;
+        let mut stopped_at = None;
 
         let mut index_adjustment: usize = 0;
         let mut next_valid_offset: usize = 0;
@@ -271,6 +285,11 @@ impl Binwalk {
                     if let Ok(mut signature_result) = (signature.parser)(file_data, magic_start) {
                         // Auto populate some signature result fields
                         signature_result_auto_populate(&mut signature_result, signature);
+
+                        if !keep(&signature_result) {
+                            stopped_at = Some(signature_result.offset);
+                            break;
+                        }
 
                         // Add this signature to the file map
                         file_map.push(signature_result.clone());
@@ -311,7 +330,9 @@ impl Binwalk {
          *  1) next_valid_offset exceeds available_data
          *  2) previous_valid_offset <= next_valid_offset
          */
-        while is_offset_safe(available_data, next_valid_offset, previous_valid_offset) {
+        'scan: while stopped_at.is_none()
+            && is_offset_safe(available_data, next_valid_offset, previous_valid_offset)
+        {
             // Update the previous valid offset in praparation for the next loop iteration
             previous_valid_offset = Some(next_valid_offset);
 
@@ -361,6 +382,11 @@ impl Binwalk {
 
                     // Auto populate some signature result fields
                     signature_result_auto_populate(&mut signature_result, &signature);
+
+                    if !keep(&signature_result) {
+                        stopped_at = Some(signature_result.offset);
+                        break 'scan;
+                    }
 
                     // Add this signature to the file map
                     file_map.push(signature_result.clone());
@@ -527,7 +553,7 @@ impl Binwalk {
 
         debug!("Found {} valid signatures", file_map.len());
 
-        file_map
+        (file_map, stopped_at)
     }
 
     /// Extract all extractable signatures found in a file.

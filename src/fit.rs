@@ -28,6 +28,12 @@ const MAX_PROPS: usize = 1_000_000;
 const MAX_TEXT: usize = 256;
 /// The .dts text is paid for from the memory budget in pieces of this size.
 const DTS_CHUNK: usize = 64 * 1024;
+/// Property names longer than this are refused (the format allows 31
+/// characters): a name is looked for up to its NUL, and a tree must not be
+/// able to make that a long search.
+const MAX_PROP_NAME: usize = 256;
+/// Memory a FIT image record takes besides its texts.
+const IMAGE_COST: u64 = 128;
 
 pub struct FitImage {
     /// Node name under /images, e.g. "kernel@1".
@@ -77,9 +83,10 @@ impl<'a> Fdt<'a> {
         &self.data[at..at + len]
     }
 
+    /// The name of a property (checked by `parse` to end with a NUL within
+    /// MAX_PROP_NAME bytes).
     fn prop_name(&self, p: &Prop) -> &'a [u8] {
-        let s = &self.strings[p.name..];
-        &s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]
+        until_nul(&self.strings[p.name..])
     }
 
     fn props(&self, n: usize) -> &[Prop] {
@@ -168,8 +175,26 @@ impl From<String> for Refused {
     }
 }
 
-/// The device tree at the start of `data`.
-fn parse(data: &[u8]) -> Result<Fdt<'_>, Refused> {
+/// Room for one more element in `v`, its memory paid for with `take` as
+/// the vector grows.
+fn room<T>(v: &mut Vec<T>, take: &mut dyn FnMut(u64) -> Result<(), String>) -> Result<(), Refused> {
+    if v.len() == v.capacity() {
+        let more = v.capacity().max(64);
+        take((more * std::mem::size_of::<T>()) as u64).map_err(|why| Refused {
+            message: format!("the nodes and properties of the device tree: {why}"),
+            limit: true,
+        })?;
+        v.reserve_exact(more);
+    }
+    Ok(())
+}
+
+/// The device tree at the start of `data`; the memory its nodes and
+/// properties take is paid for with `take`.
+fn parse<'a>(
+    data: &'a [u8],
+    take: &mut dyn FnMut(u64) -> Result<(), String>,
+) -> Result<Fdt<'a>, Refused> {
     if be32(data, 0) != Some(MAGIC) {
         return Err("no device tree magic".into());
     }
@@ -181,12 +206,16 @@ fn parse(data: &[u8]) -> Result<Fdt<'_>, Refused> {
     // Read only what the header says the tree takes (all there is when the
     // data is cut short); property values are ranges of this.
     let data = &data[..total.min(data.len())];
-    // the strings block's size is in the header since version 3
-    let strings_end = be32(data, 32)
-        .filter(|_| version >= 3)
-        .and_then(|n| off_strings.checked_add(n as usize))
-        .filter(|&end| end <= data.len())
-        .unwrap_or(data.len());
+    // The strings block's size is in the header since version 3: it must
+    // fit, never stretched to the end of the data (older versions have
+    // none, and their block ends with the tree).
+    let strings_end = match be32(data, 32).filter(|_| version >= 3) {
+        Some(n) => off_strings
+            .checked_add(n as usize)
+            .filter(|&end| end <= data.len())
+            .ok_or("strings block out of range")?,
+        None => data.len(),
+    };
     let strings = data
         .get(off_strings..strings_end)
         .ok_or("strings block out of range")?;
@@ -224,6 +253,7 @@ fn parse(data: &[u8]) -> Result<Fdt<'_>, Refused> {
                     return Err("more than one root node".into());
                 }
                 let name = until_nul(st.get(pos..).ok_or_else(past_end)?);
+                room(&mut nodes, take)?;
                 nodes.push(Node {
                     name: (pos, name.len()),
                     props: (props.len(), props.len()),
@@ -243,8 +273,16 @@ fn parse(data: &[u8]) -> Result<Fdt<'_>, Refused> {
                 if at + len > st.len() {
                     return Err("property runs past the end of the structure".into());
                 }
-                if name >= strings.len() {
-                    return Err("bad property name".into());
+                // a name must end, with a NUL, inside the strings block
+                let ends = strings
+                    .get(name..)
+                    .and_then(|s| s.iter().take(MAX_PROP_NAME + 1).position(|&c| c == 0));
+                if ends.is_none() {
+                    return Err(format!(
+                        "a property name at {name} in the strings block is not NUL-terminated \
+                         within it, or longer than {MAX_PROP_NAME} bytes"
+                    )
+                    .into());
                 }
                 let &n = open.last().ok_or("property outside a node")?;
                 // properties come before subnodes, so a node's are in a row
@@ -257,6 +295,7 @@ fn parse(data: &[u8]) -> Result<Fdt<'_>, Refused> {
                         limit: true,
                     });
                 }
+                room(&mut props, take)?;
                 props.push(Prop { name, at, len });
                 nodes[n].props.1 = props.len();
                 pos = align4(at + len);
@@ -278,10 +317,32 @@ fn parse(data: &[u8]) -> Result<Fdt<'_>, Refused> {
     })
 }
 
+/// The images of a FIT, and the size of its tree.
+pub struct Fit {
+    pub images: Vec<FitImage>,
+    pub total: u64,
+}
+
+impl Fit {
+    /// Where the FIT ends, external data included.
+    pub fn extent(&self) -> u64 {
+        self.images
+            .iter()
+            .map(|i| i.offset + i.len)
+            .max()
+            .unwrap_or(self.total)
+            .max(self.total)
+    }
+}
+
 /// The images of the FIT at the start of `data`; Err when it is not a FIT
-/// (a plain device tree has no /images node).
-pub fn images(data: &[u8]) -> Result<Vec<FitImage>, String> {
-    let fdt = parse(data).map_err(|r| r.message)?;
+/// (a plain device tree has no /images node). Each image record is paid
+/// for with `take` before it is made.
+pub fn images(
+    data: &[u8],
+    take: &mut dyn FnMut(u64) -> Result<(), String>,
+) -> Result<Fit, Refused> {
+    let fdt = parse(data, take)?;
     let images = fdt
         .child(0, "images")
         .filter(|&n| fdt.children(n).next().is_some())
@@ -311,6 +372,14 @@ pub fn images(data: &[u8]) -> Result<Vec<FitImage>, String> {
             _ => continue,
         }
         let name = text(fdt.name(node));
+        // the texts below take at most this much
+        let cost = IMAGE_COST + 9 * (MAX_TEXT as u64 + 16);
+        if let Err(why) = take(cost) {
+            return Err(Refused {
+                message: format!("the images of the FIT: {why}"),
+                limit: true,
+            });
+        }
         let mut description = format!("FIT image \"{name}\"");
         let desc = field("description");
         if !desc.is_empty() {
@@ -336,27 +405,18 @@ pub fn images(data: &[u8]) -> Result<Vec<FitImage>, String> {
             description,
         });
     }
-    Ok(out)
-}
-
-/// Where the FIT at the start of `data` ends, external data included.
-pub fn extent(data: &[u8]) -> Option<u64> {
-    let total = be32(data, 4)? as u64;
-    let images = images(data).ok()?;
-    Some(
-        images
-            .iter()
-            .map(|i| i.offset + i.len)
-            .max()
-            .unwrap_or(total)
-            .max(total),
-    )
+    Ok(Fit {
+        images: out,
+        total: fdt.total as u64,
+    })
 }
 
 /// Device tree source text, and why it was cut short if it was.
 pub struct Dts {
     pub text: String,
     pub cut: Option<String>,
+    /// Names with bytes the DTS syntax does not allow, written escaped.
+    pub escaped: usize,
 }
 
 /// Text written as it is paid for: `take` is asked for each piece of
@@ -399,10 +459,10 @@ impl<T: FnMut(u64) -> Result<(), String>> Write for Paid<T> {
 /// long; text cut short by either ends with a comment saying so.
 pub fn to_dts(
     data: &[u8],
-    take: impl FnMut(u64) -> Result<(), String>,
+    mut take: impl FnMut(u64) -> Result<(), String>,
     max: usize,
 ) -> Result<Dts, Refused> {
-    let fdt = parse(data)?;
+    let fdt = parse(data, &mut take)?;
     let mut out = Paid {
         text: String::new(),
         paid: 0,
@@ -410,15 +470,54 @@ pub fn to_dts(
         take,
         cut: None,
     };
-    let _ = write_dts(&mut out, &fdt);
+    let mut escaped = 0;
+    let _ = write_dts(&mut out, &fdt, &mut escaped);
     let mut text = out.text;
     if let Some(why) = &out.cut {
         text.push_str(&format!("\n/* cut here: {why} */\n"));
     }
-    Ok(Dts { text, cut: out.cut })
+    Ok(Dts {
+        text,
+        cut: out.cut,
+        escaped,
+    })
 }
 
-fn write_dts(out: &mut impl Write, fdt: &Fdt) -> fmt::Result {
+/// Characters of node names (with `@` before the unit address) and of
+/// property names, as the Devicetree Specification allows them.
+fn node_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b",._+-@".contains(&b)
+}
+
+fn prop_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b",._+?#-".contains(&b)
+}
+
+/// Write a name from the tree; bytes the syntax does not allow (a newline,
+/// `{`, `;`, ...) are written as `\xNN`, so that the text always shows the
+/// tree's real structure. Counts the names that needed it.
+fn write_name(
+    out: &mut impl Write,
+    name: &[u8],
+    allowed: fn(u8) -> bool,
+    escaped: &mut usize,
+) -> fmt::Result {
+    if !name.is_empty() && name.iter().all(|&b| allowed(b)) {
+        // all ASCII
+        return out.write_str(std::str::from_utf8(name).unwrap_or_default());
+    }
+    *escaped += 1;
+    for &b in name {
+        if allowed(b) {
+            out.write_char(b as char)?;
+        } else {
+            write!(out, "\\x{b:02x}")?;
+        }
+    }
+    Ok(())
+}
+
+fn write_dts(out: &mut impl Write, fdt: &Fdt, escaped: &mut usize) -> fmt::Result {
     out.write_str("/dts-v1/;\n")?;
     // memory reservations: pairs of address and size, ended by zeros
     if let Some(mut at) = be32(fdt.data, 16).map(|o| o as usize) {
@@ -432,30 +531,29 @@ fn write_dts(out: &mut impl Write, fdt: &Fdt) -> fmt::Result {
             at += 16;
         }
     }
-    write_node(out, fdt, 0, 0)
+    write_node(out, fdt, 0, 0, escaped)
 }
 
-fn write_node(out: &mut impl Write, fdt: &Fdt, n: usize, depth: usize) -> fmt::Result {
+fn write_node(
+    out: &mut impl Write,
+    fdt: &Fdt,
+    n: usize,
+    depth: usize,
+    escaped: &mut usize,
+) -> fmt::Result {
     let indent = || "\t".repeat(depth);
     if depth == 0 {
         out.write_str("/ {\n")?;
     } else {
-        writeln!(
-            out,
-            "{}{} {{",
-            indent(),
-            String::from_utf8_lossy(fdt.name(n))
-        )?;
+        out.write_str(&indent())?;
+        write_name(out, fdt.name(n), node_char, escaped)?;
+        out.write_str(" {\n")?;
     }
     let props = fdt.props(n);
     for p in props {
         let value = &fdt.data[p.at..p.at + p.len];
-        write!(
-            out,
-            "{}\t{}",
-            indent(),
-            String::from_utf8_lossy(fdt.prop_name(p))
-        )?;
+        write!(out, "{}\t", indent())?;
+        write_name(out, fdt.prop_name(p), prop_char, escaped)?;
         if !value.is_empty() {
             out.write_str(" = ")?;
             write_value(out, value)?;
@@ -466,7 +564,7 @@ fn write_node(out: &mut impl Write, fdt: &Fdt, n: usize, depth: usize) -> fmt::R
         if i > 0 || !props.is_empty() {
             out.write_str("\n")?;
         }
-        write_node(out, fdt, child, depth + 1)?;
+        write_node(out, fdt, child, depth + 1, escaped)?;
     }
     writeln!(out, "{}}};", indent())
 }
@@ -602,7 +700,8 @@ pub mod tests {
     #[test]
     fn finds_inline_and_external_images() {
         let fit = sample(b"KERNELDATA", b"RAMDISK");
-        let imgs = images(&fit).unwrap();
+        let f = images(&fit, &mut free).unwrap();
+        let imgs = &f.images;
         assert_eq!(imgs.len(), 2);
         let k = &imgs[0];
         assert_eq!(
@@ -613,7 +712,7 @@ pub mod tests {
         assert!(k.description.contains("Linux") && k.description.contains("load 0x80008000"));
         let r = &imgs[1];
         assert_eq!(&fit[r.offset as usize..][..r.len as usize], b"RAMDISK");
-        assert_eq!(extent(&fit), Some(fit.len() as u64));
+        assert_eq!(f.extent(), fit.len() as u64);
     }
 
     #[test]
@@ -648,8 +747,8 @@ pub mod tests {
         // rename "images" so there is no /images node
         let at = fit.windows(6).position(|w| w == b"images").unwrap();
         fit[at] = b'x';
-        assert!(images(&fit).is_err());
-        assert!(images(b"not a tree").is_err());
+        assert!(images(&fit, &mut free).is_err());
+        assert!(images(b"not a tree", &mut free).is_err());
     }
 
     #[test]
@@ -705,8 +804,7 @@ pub mod tests {
         fit.extend(&st);
         fit.extend(&strings);
         fit.extend([0u8; 64]);
-        assert!(images(&fit).unwrap().is_empty());
-        assert!(extent(&fit).is_some());
+        assert!(images(&fit, &mut free).unwrap().images.is_empty());
     }
 
     #[test]
@@ -743,7 +841,7 @@ pub mod tests {
         dt.extend(&st);
         let e = to_dts(&dt, free, 1 << 30).err().unwrap();
         assert!(e.message.contains("deeper"), "{}", e.message);
-        assert!(images(&dt).is_err());
+        assert!(images(&dt, &mut free).is_err());
     }
 
     fn free(_: u64) -> Result<(), String> {
@@ -800,9 +898,10 @@ pub mod tests {
     }
 
     #[test]
-    fn property_names_are_not_copied() {
+    fn property_names_must_end_within_the_strings_block() {
         // 2,000 properties all named by one 1 MiB string: 2 GiB when every
-        // property kept a copy of its name
+        // property kept a copy of its name, and a long search for each
+        // name's end; such a name is refused
         let mut strings = vec![b'x'; 1 << 20];
         strings.push(0);
         let mut st = Vec::new();
@@ -811,14 +910,76 @@ pub mod tests {
             prop(&mut st, 0, b"");
         }
         st.extend(END_NODE.to_be_bytes());
-        let dt = blob(st, &strings);
-        let fdt = parse(&dt).ok().unwrap();
+        let r = parse(&blob(st.clone(), &strings), &mut free).err().unwrap();
+        assert!(r.message.contains("longer than 256"), "{}", r.message);
+        // names up to 256 bytes are fine, and not copied
+        let mut strings = vec![b'x'; 256];
+        strings.push(0);
+        let dt = blob(st.clone(), &strings);
+        let fdt = parse(&dt, &mut free).ok().unwrap();
         assert_eq!(fdt.props.len(), 2000);
-        assert_eq!(fdt.prop_name(&fdt.props[0]).len(), 1 << 20);
-        // the text is long, but paid for and cut at the limit
-        let dts = to_dts(&dt, free, 4 << 20).unwrap();
-        assert!(dts.text.len() <= (4 << 20) + 200);
-        assert!(dts.cut.unwrap().contains("--unpack-max-mib"));
+        assert_eq!(fdt.prop_name(&fdt.props[0]).len(), 256);
+        // a name without its NUL in the block
+        let r = parse(&blob(st, b"name"), &mut free).err().unwrap();
+        assert!(r.message.contains("not NUL-terminated"), "{}", r.message);
+    }
+
+    #[test]
+    fn a_bad_strings_block_size_is_refused() {
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        prop(&mut st, 0, b"");
+        st.extend(END_NODE.to_be_bytes());
+        let mut dt = blob(st, b"p\0");
+        assert!(parse(&dt, &mut free).is_ok());
+        // size_dt_strings past the end: refused, not stretched to the end
+        dt[32..36].copy_from_slice(&1000u32.to_be_bytes());
+        assert_eq!(
+            parse(&dt, &mut free).err().unwrap().message,
+            "strings block out of range"
+        );
+    }
+
+    #[test]
+    fn names_dts_cannot_hold_are_escaped() {
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        begin(&mut st, b"evil\n};\n/ {");
+        prop(&mut st, 0, b"\0\0\0\x01");
+        st.extend(END_NODE.to_be_bytes());
+        st.extend(END_NODE.to_be_bytes());
+        let dt = blob(st, b"a=b;\0");
+        let dts = to_dts(&dt, free, 1 << 20).unwrap();
+        assert_eq!(dts.escaped, 2);
+        assert!(
+            dts.text
+                .contains("\tevil\\x0a\\x7d\\x3b\\x0a\\x2f\\x20\\x7b {\n"),
+            "{}",
+            dts.text
+        );
+        assert!(
+            dts.text.contains("\t\ta\\x3db\\x3b = <0x1>;"),
+            "{}",
+            dts.text
+        );
+        // real names are written as they are
+        let fit = sample(b"K", b"R");
+        assert_eq!(to_dts(&fit, free, 1 << 20).unwrap().escaped, 0);
+    }
+
+    #[test]
+    fn fit_images_are_paid_for() {
+        let fit = sample(b"K", b"R");
+        let mut paid = 0;
+        let f = images(&fit, &mut |n| {
+            paid += n;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(f.images.len(), 2);
+        assert!(paid >= 2 * IMAGE_COST);
+        let r = images(&fit, &mut |_| Err("used up".into())).err().unwrap();
+        assert!(r.limit && r.message.ends_with("used up"));
     }
 
     #[test]
@@ -830,7 +991,7 @@ pub mod tests {
             st.extend(END_NODE.to_be_bytes());
         }
         st.extend(END_NODE.to_be_bytes());
-        let r = parse(&blob(st, b"p\0")).err().unwrap();
+        let r = parse(&blob(st, b"p\0"), &mut free).err().unwrap();
         assert!(r.limit && r.message.contains("nodes"), "{}", r.message);
 
         let mut st = Vec::new();
@@ -839,7 +1000,7 @@ pub mod tests {
             prop(&mut st, 0, b"");
         }
         st.extend(END_NODE.to_be_bytes());
-        let r = parse(&blob(st, b"p\0")).err().unwrap();
+        let r = parse(&blob(st, b"p\0"), &mut free).err().unwrap();
         assert!(r.limit && r.message.contains("properties"), "{}", r.message);
     }
 
@@ -850,17 +1011,17 @@ pub mod tests {
         prop(&mut st, 0, b"\0\0\0\x01");
         st.extend(END_NODE.to_be_bytes());
         let good = blob(st, b"p\0");
-        assert!(parse(&good).is_ok());
+        assert!(parse(&good, &mut free).is_ok());
         // size_dt_struct one word short: END lies outside the block
         let mut short = good.clone();
         let n = u32::from_be_bytes(short[36..40].try_into().unwrap());
         short[36..40].copy_from_slice(&(n - 4).to_be_bytes());
-        assert!(parse(&short).is_err());
+        assert!(parse(&short, &mut free).is_err());
         // a block said to reach past the tree
         let mut long = good.clone();
         long[36..40].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(
-            parse(&long).err().unwrap().message,
+            parse(&long, &mut free).err().unwrap().message,
             "structure block out of range"
         );
     }
@@ -914,7 +1075,7 @@ pub mod tests {
         st.extend(END_NODE.to_be_bytes());
         st.extend(END_NODE.to_be_bytes());
         let fit = blob(st, b"description\0data\0");
-        let imgs = images(&fit).unwrap();
+        let imgs = images(&fit, &mut free).unwrap().images;
         assert_eq!(imgs.len(), 1);
         assert!(
             imgs[0].description.len() < MAX_TEXT + 50,

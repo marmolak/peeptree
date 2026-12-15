@@ -24,4 +24,10 @@ Changes against the published crate:
   may link the liblzma C library, and backhand, which peeptree uses for
   SquashFS, depends on `liblzma`.
 
-No library source file was changed.
+One library source file was changed, `src/binwalk.rs`: `scan` is now
+`scan_while`, which asks a callback before each signature result is kept
+and stops when it says no (returning the results so far and the offset of
+the result refused); `scan` calls it with a callback that always says yes,
+so it behaves as before. Peeptree pays for each result from its memory
+budget this way: a file full of small valid signatures cannot fill memory
+with results before any is paid for. Nothing else in the library changed.
