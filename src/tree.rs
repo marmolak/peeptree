@@ -191,15 +191,36 @@ impl Tree {
         wanted: &[u8],
         taken: &dyn Fn(&[u8]) -> bool,
     ) -> OsString {
-        let mut name = naming::fit(wanted, naming::NAME_MAX);
-        let mut n = 1;
-        while self.child(parent, &name).is_some() || taken(&name) {
-            n += 1;
-            let suffix = format!("~{n}");
-            name = naming::fit(wanted, naming::NAME_MAX - suffix.len());
-            name.extend_from_slice(suffix.as_bytes());
+        let name = naming::fit(wanted, naming::NAME_MAX);
+        let used = |name: &[u8]| self.child(parent, name).is_some() || taken(name);
+        if !used(&name) {
+            return OsString::from(std::ffi::OsStr::from_bytes(&name));
         }
-        OsString::from(std::ffi::OsStr::from_bytes(&name))
+        let with = |n: u64| {
+            let suffix = format!("~{n}");
+            let mut name = naming::fit(wanted, naming::NAME_MAX - suffix.len());
+            name.extend_from_slice(suffix.as_bytes());
+            name
+        };
+        // Suffixes are given out in order, so those in use are mostly
+        // ~2..~k: a free one is found by doubling and then halving, in
+        // about 2 log k tries, not k (a name repeated by a hostile image
+        // would make that quadratic). Any free suffix will do; when ~2..~k
+        // are all in use, it is ~k+1, as counting up would find.
+        let (mut low, mut high) = (1, 2);
+        while used(&with(high)) {
+            (low, high) = (high, high * 2);
+        }
+        // low is in use (or 1, the plain name), high is free
+        while high - low > 1 {
+            let mid = low + (high - low) / 2;
+            if used(&with(mid)) {
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        OsString::from(std::ffi::OsStr::from_bytes(&with(high)))
     }
 
     /// Path of node `idx` below the directory of image `container` that it
@@ -328,5 +349,38 @@ mod tests {
         t.add(ROOT, second, note());
         let third = t.free_name(ROOT, long.as_bytes());
         assert!(third.len() <= 255 && third.as_bytes().ends_with(b"~3"));
+    }
+
+    #[test]
+    fn many_equal_names_get_the_next_suffix_quickly() {
+        let mut t = Tree::new(false);
+        let note = || Kind::Note {
+            container: ROOT,
+            text: String::new(),
+        };
+        let tries = std::cell::Cell::new(0u64);
+        let counting = |_: &[u8]| {
+            tries.set(tries.get() + 1);
+            false
+        };
+        for i in 1..=5000u64 {
+            let name = t.free_name_with(ROOT, b"k", &counting);
+            let want = if i == 1 {
+                "k".to_string()
+            } else {
+                format!("k~{i}")
+            };
+            assert_eq!(name.to_str().unwrap(), want);
+            t.add(ROOT, name, note());
+        }
+        // about 2 log k tries each, not k (12.5 million in all)
+        assert!(tries.get() < 5000 * 30, "{}", tries.get());
+        // a name already there out of order: still a free one
+        let mut t = Tree::new(false);
+        for n in ["k", "k~2", "k~4"] {
+            t.add(ROOT, n.into(), note());
+        }
+        let name = t.free_name(ROOT, b"k");
+        assert!(t.child(ROOT, name.as_bytes()).is_none() && name != "k");
     }
 }
