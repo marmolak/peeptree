@@ -1,0 +1,106 @@
+# How peeptree reads device trees
+
+Device trees (DTB) are read by `src/fit.rs`: plain ones get their source
+text (`.dts`), and U-Boot FIT images (a device tree with an `/images` node)
+are shown as their images. This is what it accepts and refuses, so that a
+change, or a review, can be checked against one list.
+
+The format is the Flattened Devicetree format of the
+[Devicetree Specification](https://www.devicetree.org/specifications/),
+chapter 5; the rules below follow it. The reference implementation is
+[dtc](https://git.kernel.org/pub/scm/utils/dtc/dtc.git): peeptree's text is
+checked against it (see Tests).
+
+## Header
+
+| field (offset) | rule |
+|---|---|
+| magic (0) | `0xd00dfeed`, else not a device tree |
+| totalsize (4) | at least the header's size; only this much is read (less if the data ends first) |
+| version (20) | header size by version: 28 bytes, 32 from version 2, 36 from 3 (`size_dt_strings`), 40 from 17 (`size_dt_struct`) |
+| off_mem_rsvmap (16) | a multiple of 8 |
+| off_dt_struct (8) | a multiple of 4 |
+| size_dt_strings (32), version 3 and later | the strings block must fit in the tree; never stretched to its end |
+| size_dt_struct (36), version 17 and later | the structure block must fit; no token may lie past it |
+
+## Blocks
+
+- The header, the memory reservation map, the structure block and the
+  strings block must not overlap. For versions before 17, the structure
+  block ends after its `FDT_END` token.
+- The memory reservation map is 16-byte entries (address, size) ended by an
+  all-zero entry, which must come before the next block (or the end of the
+  tree). Its entries are shown as `/memreserve/` lines.
+
+## Structure block
+
+- Tokens: `BEGIN_NODE` (name, NUL, padding to 4 bytes), `END_NODE`, `PROP`
+  (length, name offset, value, padding), `NOP`, `END`. Any other token is
+  refused.
+- One root node; nodes balanced; a property inside a node and before the
+  node's subnodes, as the specification requires.
+- A property's value must lie inside the structure block.
+- A property name is an offset into the strings block; the name must end
+  with a NUL inside the block, within 256 bytes (the specification allows
+  31 characters; dtc accepts longer ones, and real trees have them).
+
+## Limits
+
+These count as limits, not errors, in the error report:
+
+- at most 100,000 nodes, 1,000,000 properties, nesting 64 levels;
+- the memory the parsed tree takes is paid for from `--unpack-mem-mib` as
+  it grows, and given back when the tree is no longer needed (also when it
+  is refused);
+- `.dts` text is paid for as it is written and is at most
+  `--unpack-max-mib`; text cut short ends with a comment saying so;
+- the records of a FIT's images are paid for while they exist, and their
+  text fields are cut to 256 bytes.
+
+Nothing is copied while reading: names and values are ranges of the blob.
+
+## Source text
+
+As `dtc -I dtb -O dts` writes it: strings (NUL-terminated, printable) as
+strings, whole 32-bit words as `<cells>`, anything else as `[bytes]`,
+phandles as numbers.
+
+A name DTS cannot hold is replaced, so the text is always valid DTS:
+
+- characters outside the specification's sets (node names
+  `A-Za-z0-9,._+-@`, property names `A-Za-z0-9,._+?#-`), or no name;
+- a name a sibling already has (dtc refuses duplicates).
+
+Such a name is written as `peeptree-name-N` (unique in the text), after a
+comment with the name in the tree, non-printable bytes and `*`, `/`, `\`,
+`"` as `\xNN`:
+
+```
+/* peeptree: renamed, the name in the tree is "evil\x0a{" (not valid in DTS) */ peeptree-name-1 {
+```
+
+The manifest's description of the `.dts` file says how many names were
+replaced.
+
+## Tests
+
+- `src/fit.rs` has a test for each rule above.
+- `dtc_reads_our_dts_back` compiles a sample with the real dtc, writes it
+  out with peeptree, compiles that again and compares both trees as dtc
+  shows them; also for trees with names DTS cannot hold. It runs when `dtc`
+  is in `PATH` and is skipped otherwise.
+- `dump_device_trees` (ignored) writes every device tree found in a
+  firmware file with peeptree's text, to be checked against dtc the same
+  way:
+
+  ```sh
+  PEEPTREE_FW=fw.bin PEEPTREE_DUMP=out cargo test dump_device_trees -- --ignored
+  for d in out/*.dtb; do
+      n=${d%.dtb}
+      dtc -q -I dts -O dtb -o $n.ours.dtb $n.dts &&
+      cmp <(dtc -q -I dtb -O dts $d) <(dtc -q -I dtb -O dts $n.ours.dtb)
+  done
+  ```
+
+  TP-Link Archer AX53 v2 (24 trees) and OpenWrt 23.05.5 for Archer C7 v5
+  (1 tree): all the same tree.

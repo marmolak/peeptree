@@ -12,6 +12,8 @@ const PROP: u32 = 3;
 const NOP: u32 = 4;
 const END: u32 = 9;
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::{self, Write};
 
 /// Nodes nested deeper than this are refused: real device trees stay well
@@ -75,6 +77,11 @@ struct Fdt<'a> {
     nodes: Vec<Node>,
     props: Vec<Prop>,
     total: usize,
+    /// Where the memory reservation map starts, and its entries (without
+    /// the terminating one).
+    reservations: (usize, usize),
+    /// What the arrays above were paid (see `parse`).
+    paid: u64,
 }
 
 impl<'a> Fdt<'a> {
@@ -176,24 +183,59 @@ impl From<String> for Refused {
 }
 
 /// Room for one more element in `v`, its memory paid for with `take` as
-/// the vector grows.
-fn room<T>(v: &mut Vec<T>, take: &mut dyn FnMut(u64) -> Result<(), String>) -> Result<(), Refused> {
+/// the vector grows; `paid` counts it.
+fn room<T>(
+    v: &mut Vec<T>,
+    take: &mut dyn FnMut(u64) -> Result<(), String>,
+    paid: &mut u64,
+) -> Result<(), Refused> {
     if v.len() == v.capacity() {
         let more = v.capacity().max(64);
-        take((more * std::mem::size_of::<T>()) as u64).map_err(|why| Refused {
+        let n = (more * std::mem::size_of::<T>()) as u64;
+        take(n).map_err(|why| Refused {
             message: format!("the nodes and properties of the device tree: {why}"),
             limit: true,
         })?;
+        *paid += n;
         v.reserve_exact(more);
     }
     Ok(())
 }
 
-/// The device tree at the start of `data`; the memory its nodes and
-/// properties take is paid for with `take`.
+/// Size of the header of a version of the format: fields were added in
+/// versions 2 (boot_cpuid_phys), 3 (size_dt_strings) and 17
+/// (size_dt_struct).
+fn header_size(version: u32) -> usize {
+    match version {
+        17.. => 40,
+        3.. => 36,
+        2 => 32,
+        _ => 28,
+    }
+}
+
+/// The device tree at the start of `data`, checked as the Devicetree
+/// Specification (chapter 5) lays it out; see docs/device-tree.md. The
+/// memory its nodes and properties take is paid for with `take`; the caller
+/// gives `paid` back when the tree is dropped; when it is refused, `give`
+/// gets back what was paid at once.
 fn parse<'a>(
     data: &'a [u8],
     take: &mut dyn FnMut(u64) -> Result<(), String>,
+    give: &mut dyn FnMut(u64),
+) -> Result<Fdt<'a>, Refused> {
+    let mut paid = 0;
+    let fdt = read_tree(data, take, &mut paid);
+    if fdt.is_err() {
+        give(paid);
+    }
+    fdt
+}
+
+fn read_tree<'a>(
+    data: &'a [u8],
+    take: &mut dyn FnMut(u64) -> Result<(), String>,
+    paid: &mut u64,
 ) -> Result<Fdt<'a>, Refused> {
     if be32(data, 0) != Some(MAGIC) {
         return Err("no device tree magic".into());
@@ -202,10 +244,18 @@ fn parse<'a>(
     let total = be32(data, 4).ok_or_else(short)? as usize;
     let off_struct = be32(data, 8).ok_or_else(short)? as usize;
     let off_strings = be32(data, 12).ok_or_else(short)? as usize;
-    let version = be32(data, 20).unwrap_or(0);
+    let off_rsvmap = be32(data, 16).ok_or_else(short)? as usize;
+    let version = be32(data, 20).ok_or_else(short)?;
+    let header = header_size(version);
+    if total < header || data.len() < header {
+        return Err("short header".into());
+    }
     // Read only what the header says the tree takes (all there is when the
     // data is cut short); property values are ranges of this.
     let data = &data[..total.min(data.len())];
+    if !off_rsvmap.is_multiple_of(8) || !off_struct.is_multiple_of(4) {
+        return Err("a block is not aligned (reservation map to 8 bytes, structure to 4)".into());
+    }
     // The strings block's size is in the header since version 3: it must
     // fit, never stretched to the end of the data (older versions have
     // none, and their block ends with the tree).
@@ -227,6 +277,26 @@ fn parse<'a>(
             .ok_or("structure block out of range")?,
         None => data.len(),
     };
+    // The memory reservation map: 16-byte entries ended by an all-zero one,
+    // which must come before the next block (or the end of the tree).
+    let rsv_limit = [off_struct, off_strings, data.len()]
+        .into_iter()
+        .filter(|&o| o > off_rsvmap)
+        .min()
+        .unwrap_or(off_rsvmap);
+    let mut entries = 0;
+    loop {
+        let at = off_rsvmap + 16 * entries;
+        let entry = data
+            .get(at..at + 16)
+            .filter(|_| at + 16 <= rsv_limit)
+            .ok_or("the memory reservation map has no terminating entry before the next block")?;
+        if entry.iter().all(|&b| b == 0) {
+            break;
+        }
+        entries += 1;
+    }
+    let rsv_end = off_rsvmap + 16 * (entries + 1);
     let st = &data[..struct_end];
     let past_end = || Refused::from("structure runs past its end");
 
@@ -253,7 +323,7 @@ fn parse<'a>(
                     return Err("more than one root node".into());
                 }
                 let name = until_nul(st.get(pos..).ok_or_else(past_end)?);
-                room(&mut nodes, take)?;
+                room(&mut nodes, take, paid)?;
                 nodes.push(Node {
                     name: (pos, name.len()),
                     props: (props.len(), props.len()),
@@ -295,7 +365,7 @@ fn parse<'a>(
                         limit: true,
                     });
                 }
-                room(&mut props, take)?;
+                room(&mut props, take, paid)?;
                 props.push(Prop { name, at, len });
                 nodes[n].props.1 = props.len();
                 pos = align4(at + len);
@@ -308,12 +378,32 @@ fn parse<'a>(
     if nodes.is_empty() || !open.is_empty() {
         return Err("no complete root node".into());
     }
+    // The header, the reservation map and the structure block (as far as
+    // its END token, for versions that do not give its size) and the
+    // strings block must not overlap: no byte may be read as two things.
+    let struct_end = if version >= 17 { struct_end } else { pos };
+    let blocks = [
+        ("header", 0, header),
+        ("memory reservation map", off_rsvmap, rsv_end),
+        ("structure block", off_struct, struct_end),
+        ("strings block", off_strings, strings_end),
+    ];
+    for (i, a) in blocks.iter().enumerate() {
+        for b in &blocks[i + 1..] {
+            let empty = a.1 == a.2 || b.1 == b.2;
+            if !empty && a.1 < b.2 && b.1 < a.2 {
+                return Err(format!("the {} and the {} overlap", a.0, b.0).into());
+            }
+        }
+    }
     Ok(Fdt {
         data,
         strings,
         nodes,
         props,
         total,
+        reservations: (off_rsvmap, entries),
+        paid: *paid,
     })
 }
 
@@ -337,12 +427,24 @@ impl Fit {
 
 /// The images of the FIT at the start of `data`; Err when it is not a FIT
 /// (a plain device tree has no /images node). Each image record is paid
-/// for with `take` before it is made.
+/// for with `take` before it is made; what reading the tree took is given
+/// back with `give` when it is done.
 pub fn images(
     data: &[u8],
     take: &mut dyn FnMut(u64) -> Result<(), String>,
+    give: &mut dyn FnMut(u64),
 ) -> Result<Fit, Refused> {
-    let fdt = parse(data, take)?;
+    let fdt = parse(data, take, give)?;
+    let fit = fit_images(&fdt, data, take);
+    give(fdt.paid);
+    fit
+}
+
+fn fit_images(
+    fdt: &Fdt,
+    data: &[u8],
+    take: &mut dyn FnMut(u64) -> Result<(), String>,
+) -> Result<Fit, Refused> {
     let images = fdt
         .child(0, "images")
         .filter(|&n| fdt.children(n).next().is_some())
@@ -415,8 +517,8 @@ pub fn images(
 pub struct Dts {
     pub text: String,
     pub cut: Option<String>,
-    /// Names with bytes the DTS syntax does not allow, written escaped.
-    pub escaped: usize,
+    /// Names DTS cannot hold, written under another name (see `write_name`).
+    pub renamed: usize,
 }
 
 /// Text written as it is paid for: `take` is asked for each piece of
@@ -454,33 +556,54 @@ impl<T: FnMut(u64) -> Result<(), String>> Write for Paid<T> {
 
 /// The device tree at the start of `data` as source text, in the form of
 /// `dtc -I dtb -O dts`: strings as strings, whole 32-bit words as cells,
-/// anything else as bytes. Phandle references are shown as numbers. The
-/// text is paid for with `take` as it is written, and at most `max` bytes
-/// long; text cut short by either ends with a comment saying so.
+/// anything else as bytes. Phandle references are shown as numbers. Names
+/// that DTS cannot hold are replaced (see [`write_name`]), so the text is
+/// always valid DTS. The text is paid for with `text` as it is written, and
+/// at most `max` bytes long; text cut short by either ends with a comment
+/// saying so. What reading the tree takes is paid for with `take` and given
+/// back with `give`.
 pub fn to_dts(
     data: &[u8],
-    mut take: impl FnMut(u64) -> Result<(), String>,
+    take: &mut dyn FnMut(u64) -> Result<(), String>,
+    give: &mut dyn FnMut(u64),
+    text: impl FnMut(u64) -> Result<(), String>,
     max: usize,
 ) -> Result<Dts, Refused> {
-    let fdt = parse(data, &mut take)?;
+    let fdt = parse(data, take, give)?;
     let mut out = Paid {
         text: String::new(),
         paid: 0,
         max,
-        take,
+        take: text,
         cut: None,
     };
-    let mut escaped = 0;
-    let _ = write_dts(&mut out, &fdt, &mut escaped);
+    let mut ctx = Ctx {
+        fdt: &fdt,
+        renamed: 0,
+        next: 1,
+        take,
+        give,
+        cut: None,
+    };
+    let _ = write_dts(&mut out, &mut ctx);
+    let (renamed, cut) = (ctx.renamed, out.cut.or(ctx.cut));
+    give(fdt.paid);
     let mut text = out.text;
-    if let Some(why) = &out.cut {
+    if let Some(why) = &cut {
         text.push_str(&format!("\n/* cut here: {why} */\n"));
     }
-    Ok(Dts {
-        text,
-        cut: out.cut,
-        escaped,
-    })
+    Ok(Dts { text, cut, renamed })
+}
+
+/// What writing a tree out needs besides the text.
+struct Ctx<'c, 'd> {
+    fdt: &'c Fdt<'d>,
+    /// Names replaced so far, and the number of the next replacement.
+    renamed: usize,
+    next: usize,
+    take: &'c mut dyn FnMut(u64) -> Result<(), String>,
+    give: &'c mut dyn FnMut(u64),
+    cut: Option<String>,
 }
 
 /// Characters of node names (with `@` before the unit address) and of
@@ -493,80 +616,112 @@ fn prop_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b",._+?#-".contains(&b)
 }
 
-/// Write a name from the tree; bytes the syntax does not allow (a newline,
-/// `{`, `;`, ...) are written as `\xNN`, so that the text always shows the
-/// tree's real structure. Counts the names that needed it.
-fn write_name(
+/// Memory a name takes in the set of names seen in a node.
+const SEEN_COST: u64 = 48;
+
+/// Write a name from the tree. A name DTS cannot hold (characters the
+/// syntax does not allow, such as a newline, `{` or `;`, or no name at all)
+/// or that a sibling already has is written as `peeptree-name-N`, after a
+/// comment with the name in the tree, so the text is valid DTS and still
+/// shows the tree's real structure.
+fn write_name<'d>(
     out: &mut impl Write,
-    name: &[u8],
+    ctx: &mut Ctx<'_, 'd>,
+    name: &'d [u8],
     allowed: fn(u8) -> bool,
-    escaped: &mut usize,
+    seen: &mut HashSet<Cow<'d, [u8]>>,
 ) -> fmt::Result {
-    if !name.is_empty() && name.iter().all(|&b| allowed(b)) {
+    let valid = !name.is_empty() && name.iter().all(|&b| allowed(b));
+    if valid && seen.insert(Cow::Borrowed(name)) {
         // all ASCII
         return out.write_str(std::str::from_utf8(name).unwrap_or_default());
     }
-    *escaped += 1;
+    ctx.renamed += 1;
+    out.write_str("/* peeptree: renamed, the name in the tree is \"")?;
     for &b in name {
-        if allowed(b) {
-            out.write_char(b as char)?;
-        } else {
-            write!(out, "\\x{b:02x}")?;
+        match b {
+            b'*' | b'/' | b'\\' | b'"' => write!(out, "\\x{b:02x}")?,
+            0x20..0x7f => out.write_char(b as char)?,
+            _ => write!(out, "\\x{b:02x}")?,
         }
     }
-    Ok(())
-}
-
-fn write_dts(out: &mut impl Write, fdt: &Fdt, escaped: &mut usize) -> fmt::Result {
-    out.write_str("/dts-v1/;\n")?;
-    // memory reservations: pairs of address and size, ended by zeros
-    if let Some(mut at) = be32(fdt.data, 16).map(|o| o as usize) {
-        out.write_str("\n")?;
-        while let (Some(a), Some(b)) = (fdt.data.get(at..at + 8), fdt.data.get(at + 8..at + 16)) {
-            let (addr, size) = (number(a).unwrap_or(0), number(b).unwrap_or(0));
-            if addr == 0 && size == 0 {
-                break;
-            }
-            writeln!(out, "/memreserve/ {addr:#x} {size:#x};")?;
-            at += 16;
+    let why = if valid {
+        "a duplicate"
+    } else {
+        "not valid in DTS"
+    };
+    write!(out, "\" ({why}) */ ")?;
+    loop {
+        let new = format!("peeptree-name-{}", ctx.next);
+        ctx.next += 1;
+        if seen.insert(Cow::Owned(new.clone().into_bytes())) {
+            return out.write_str(&new);
         }
     }
-    write_node(out, fdt, 0, 0, escaped)
 }
 
-fn write_node(
+fn write_dts(out: &mut impl Write, ctx: &mut Ctx<'_, '_>) -> fmt::Result {
+    out.write_str("/dts-v1/;\n\n")?;
+    // memory reservations: pairs of address and size (checked by parse)
+    let (start, entries) = ctx.fdt.reservations;
+    for i in 0..entries {
+        let at = start + 16 * i;
+        let addr = number(&ctx.fdt.data[at..at + 8]).unwrap_or(0);
+        let size = number(&ctx.fdt.data[at + 8..at + 16]).unwrap_or(0);
+        writeln!(out, "/memreserve/ {addr:#x} {size:#x};")?;
+    }
+    out.write_str("/ {\n")?;
+    write_node(out, ctx, 0, 0)
+}
+
+/// The properties and children of node `n` (its own line is written by the
+/// caller), and its closing brace.
+fn write_node<'d>(
     out: &mut impl Write,
-    fdt: &Fdt,
+    ctx: &mut Ctx<'_, 'd>,
     n: usize,
     depth: usize,
-    escaped: &mut usize,
 ) -> fmt::Result {
+    let fdt = ctx.fdt;
     let indent = || "\t".repeat(depth);
-    if depth == 0 {
-        out.write_str("/ {\n")?;
-    } else {
-        out.write_str(&indent())?;
-        write_name(out, fdt.name(n), node_char, escaped)?;
-        out.write_str(" {\n")?;
-    }
     let props = fdt.props(n);
-    for p in props {
-        let value = &fdt.data[p.at..p.at + p.len];
-        write!(out, "{}\t", indent())?;
-        write_name(out, fdt.prop_name(p), prop_char, escaped)?;
-        if !value.is_empty() {
-            out.write_str(" = ")?;
-            write_value(out, value)?;
-        }
-        out.write_str(";\n")?;
+    // the names of this node's properties and children, to tell duplicates
+    let count = (props.len() + fdt.children(n).count()) as u64;
+    if let Err(why) = (ctx.take)(count * SEEN_COST) {
+        ctx.cut = Some(why);
+        return Err(fmt::Error);
     }
-    for (i, child) in fdt.children(n).enumerate() {
-        if i > 0 || !props.is_empty() {
-            out.write_str("\n")?;
+    let result = (|| {
+        let mut seen_props = HashSet::new();
+        let mut seen_nodes = HashSet::new();
+        for p in props {
+            let value = &fdt.data[p.at..p.at + p.len];
+            write!(out, "{}\t", indent())?;
+            write_name(out, ctx, fdt.prop_name(p), prop_char, &mut seen_props)?;
+            if !value.is_empty() {
+                out.write_str(" = ")?;
+                write_value(out, value)?;
+            }
+            out.write_str(";\n")?;
         }
-        write_node(out, fdt, child, depth + 1, escaped)?;
+        for (i, child) in fdt.children(n).enumerate() {
+            if i > 0 || !props.is_empty() {
+                out.write_str("\n")?;
+            }
+            out.write_str(&"\t".repeat(depth + 1))?;
+            write_name(out, ctx, fdt.name(child), node_char, &mut seen_nodes)?;
+            out.write_str(" {\n")?;
+            write_node(out, ctx, child, depth + 1)?;
+        }
+        Ok(())
+    })();
+    (ctx.give)(count * SEEN_COST);
+    result?;
+    if depth == 0 {
+        out.write_str("};\n")
+    } else {
+        writeln!(out, "{}}};", indent())
     }
-    writeln!(out, "{}}};", indent())
 }
 
 /// How dtc shows a property value, written straight to `out`.
@@ -700,7 +855,7 @@ pub mod tests {
     #[test]
     fn finds_inline_and_external_images() {
         let fit = sample(b"KERNELDATA", b"RAMDISK");
-        let f = images(&fit, &mut free).unwrap();
+        let f = images(&fit, &mut free, &mut nothing).unwrap();
         let imgs = &f.images;
         assert_eq!(imgs.len(), 2);
         let k = &imgs[0];
@@ -718,7 +873,7 @@ pub mod tests {
     #[test]
     fn dts_text() {
         let fit = sample(b"KERNELDATA", b"RAMDISK");
-        let dts = to_dts(&fit, free, 1 << 20).unwrap();
+        let dts = to_dts(&fit, &mut free, &mut nothing, free, 1 << 20).unwrap();
         assert!(dts.cut.is_none());
         let dts = dts.text;
         assert!(dts.starts_with("/dts-v1/;\n"), "{dts}");
@@ -747,8 +902,8 @@ pub mod tests {
         // rename "images" so there is no /images node
         let at = fit.windows(6).position(|w| w == b"images").unwrap();
         fit[at] = b'x';
-        assert!(images(&fit, &mut free).is_err());
-        assert!(images(b"not a tree", &mut free).is_err());
+        assert!(images(&fit, &mut free, &mut nothing).is_err());
+        assert!(images(b"not a tree", &mut free, &mut nothing).is_err());
     }
 
     #[test]
@@ -804,7 +959,10 @@ pub mod tests {
         fit.extend(&st);
         fit.extend(&strings);
         fit.extend([0u8; 64]);
-        assert!(images(&fit, &mut free).unwrap().images.is_empty());
+        assert!(images(&fit, &mut free, &mut nothing)
+            .unwrap()
+            .images
+            .is_empty());
     }
 
     #[test]
@@ -839,14 +997,25 @@ pub mod tests {
         dt.extend((st.len() as u32).to_be_bytes());
         dt.extend([0u8; 16]);
         dt.extend(&st);
-        let e = to_dts(&dt, free, 1 << 30).err().unwrap();
+        let e = to_dts(&dt, &mut free, &mut nothing, free, 1 << 30)
+            .err()
+            .unwrap();
         assert!(e.message.contains("deeper"), "{}", e.message);
-        assert!(images(&dt, &mut free).is_err());
+        assert!(images(&dt, &mut free, &mut nothing).is_err());
     }
 
     fn free(_: u64) -> Result<(), String> {
         Ok(())
     }
+
+    pub const MAX_NODES_FOR_TESTS: usize = MAX_NODES;
+
+    /// A version 17 tree of structure block `st` and strings `strings`.
+    pub fn blob_for_tests(st: Vec<u8>, strings: &[u8]) -> Vec<u8> {
+        blob(st, strings)
+    }
+
+    fn nothing(_: u64) {}
 
     fn pad(v: &mut Vec<u8>) {
         while !v.len().is_multiple_of(4) {
@@ -910,17 +1079,21 @@ pub mod tests {
             prop(&mut st, 0, b"");
         }
         st.extend(END_NODE.to_be_bytes());
-        let r = parse(&blob(st.clone(), &strings), &mut free).err().unwrap();
+        let r = parse(&blob(st.clone(), &strings), &mut free, &mut nothing)
+            .err()
+            .unwrap();
         assert!(r.message.contains("longer than 256"), "{}", r.message);
         // names up to 256 bytes are fine, and not copied
         let mut strings = vec![b'x'; 256];
         strings.push(0);
         let dt = blob(st.clone(), &strings);
-        let fdt = parse(&dt, &mut free).ok().unwrap();
+        let fdt = parse(&dt, &mut free, &mut nothing).ok().unwrap();
         assert_eq!(fdt.props.len(), 2000);
         assert_eq!(fdt.prop_name(&fdt.props[0]).len(), 256);
         // a name without its NUL in the block
-        let r = parse(&blob(st, b"name"), &mut free).err().unwrap();
+        let r = parse(&blob(st, b"name"), &mut free, &mut nothing)
+            .err()
+            .unwrap();
         assert!(r.message.contains("not NUL-terminated"), "{}", r.message);
     }
 
@@ -931,54 +1104,209 @@ pub mod tests {
         prop(&mut st, 0, b"");
         st.extend(END_NODE.to_be_bytes());
         let mut dt = blob(st, b"p\0");
-        assert!(parse(&dt, &mut free).is_ok());
+        assert!(parse(&dt, &mut free, &mut nothing).is_ok());
         // size_dt_strings past the end: refused, not stretched to the end
         dt[32..36].copy_from_slice(&1000u32.to_be_bytes());
         assert_eq!(
-            parse(&dt, &mut free).err().unwrap().message,
+            parse(&dt, &mut free, &mut nothing).err().unwrap().message,
             "strings block out of range"
         );
     }
 
     #[test]
-    fn names_dts_cannot_hold_are_escaped() {
+    fn names_dts_cannot_hold_are_renamed() {
         let mut st = Vec::new();
         begin(&mut st, b"");
+        prop(&mut st, 0, b"\0\0\0\x01");
+        prop(&mut st, 0, b"\0\0\0\x02");
         begin(&mut st, b"evil\n};\n/ {");
         prop(&mut st, 0, b"\0\0\0\x01");
         st.extend(END_NODE.to_be_bytes());
+        begin(&mut st, b"");
+        st.extend(END_NODE.to_be_bytes());
         st.extend(END_NODE.to_be_bytes());
         let dt = blob(st, b"a=b;\0");
-        let dts = to_dts(&dt, free, 1 << 20).unwrap();
-        assert_eq!(dts.escaped, 2);
+        let dts = to_dts(&dt, &mut free, &mut nothing, free, 1 << 20).unwrap();
+        // the property twice in the root, the node, its property, the
+        // nameless node
+        assert_eq!(dts.renamed, 5);
+        let t = &dts.text;
         assert!(
-            dts.text
-                .contains("\tevil\\x0a\\x7d\\x3b\\x0a\\x2f\\x20\\x7b {\n"),
-            "{}",
-            dts.text
+            t.contains(
+                "\t/* peeptree: renamed, the name in the tree is \"a=b;\" (not valid in DTS) */ \
+                 peeptree-name-1 = <0x1>;\n"
+            ),
+            "{t}"
         );
         assert!(
-            dts.text.contains("\t\ta\\x3db\\x3b = <0x1>;"),
-            "{}",
-            dts.text
+            t.contains("\"evil\\x0a};\\x0a\\x2f {\" (not valid in DTS) */ peeptree-name-3 {\n"),
+            "{t}"
+        );
+        assert!(
+            t.contains("\"\" (not valid in DTS) */ peeptree-name-5 {\n"),
+            "{t}"
         );
         // real names are written as they are
         let fit = sample(b"K", b"R");
-        assert_eq!(to_dts(&fit, free, 1 << 20).unwrap().escaped, 0);
+        assert_eq!(
+            to_dts(&fit, &mut free, &mut nothing, free, 1 << 20)
+                .unwrap()
+                .renamed,
+            0
+        );
+    }
+
+    #[test]
+    fn duplicate_names_are_renamed() {
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        prop(&mut st, 0, b"\0\0\0\x01");
+        prop(&mut st, 0, b"\0\0\0\x02");
+        begin(&mut st, b"n");
+        st.extend(END_NODE.to_be_bytes());
+        begin(&mut st, b"n");
+        st.extend(END_NODE.to_be_bytes());
+        st.extend(END_NODE.to_be_bytes());
+        let dt = blob(st, b"p\0");
+        let dts = to_dts(&dt, &mut free, &mut nothing, free, 1 << 20).unwrap();
+        assert_eq!(dts.renamed, 2);
+        assert!(dts.text.contains("\tp = <0x1>;\n"), "{}", dts.text);
+        assert!(
+            dts.text
+                .contains("\"p\" (a duplicate) */ peeptree-name-1 = <0x2>;"),
+            "{}",
+            dts.text
+        );
+        assert!(
+            dts.text
+                .contains("\"n\" (a duplicate) */ peeptree-name-2 {"),
+            "{}",
+            dts.text
+        );
+    }
+
+    /// `dtc` from PATH, if there is one.
+    fn dtc() -> Option<std::path::PathBuf> {
+        std::env::var_os("PATH")?
+            .to_str()?
+            .split(':')
+            .map(|d| std::path::Path::new(d).join("dtc"))
+            .find(|p| p.is_file())
+    }
+
+    /// Text dtc makes of a tree, and the tree it makes of a text.
+    fn run_dtc(
+        dtc: &std::path::Path,
+        from: &str,
+        to: &str,
+        input: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        use std::io::Write as _;
+        let mut child = std::process::Command::new(dtc)
+            .args(["-q", "-I", from, "-O", to, "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let out = child.wait_with_output().unwrap();
+        if out.status.success() {
+            Ok(out.stdout)
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+
+    /// Our text, read back by the real dtc, gives the same tree (as dtc
+    /// shows it) as the blob we read. Skipped without dtc in PATH.
+    #[test]
+    fn dtc_reads_our_dts_back() {
+        let Some(dtc) = dtc() else {
+            eprintln!("dtc not in PATH: skipped");
+            return;
+        };
+        let source = r#"/dts-v1/;
+/memreserve/ 0x10000000 0x4000;
+/ {
+	model = "Test board";
+	compatible = "vendor,board", "vendor,soc";
+	#address-cells = <1>;
+	#size-cells = <1>;
+	empty;
+	bytes = [01 02 03];
+	quote = "say \"hi\" \\ back";
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x8000000>;
+	};
+	soc {
+		serial@1000 {
+			reg = <0x1000 0x100>;
+			status = "okay";
+			linux,phandle = <0x1>;
+			this-property-name-is-longer-than-thirty-one = <0x2>;
+		};
+	};
+};
+"#;
+        let blob = run_dtc(&dtc, "dts", "dtb", source.as_bytes()).unwrap();
+        let ours = to_dts(&blob, &mut free, &mut nothing, free, 1 << 20).unwrap();
+        assert_eq!(ours.renamed, 0);
+        let again = run_dtc(&dtc, "dts", "dtb", ours.text.as_bytes())
+            .unwrap_or_else(|e| panic!("dtc refused our text: {e}\n{}", ours.text));
+        let text = |b: &[u8]| run_dtc(&dtc, "dtb", "dts", b).unwrap();
+        assert_eq!(text(&again), text(&blob));
+        // the FIT sample, and trees with names DTS cannot hold
+        for blob in [sample(b"KERNEL", b"RAMDISK"), hostile_names()] {
+            let ours = to_dts(&blob, &mut free, &mut nothing, free, 1 << 20).unwrap();
+            run_dtc(&dtc, "dts", "dtb", ours.text.as_bytes())
+                .unwrap_or_else(|e| panic!("dtc refused our text: {e}\n{}", ours.text));
+        }
+    }
+
+    /// A tree whose names DTS cannot hold: bad characters, duplicates, a
+    /// node without a name, a property named like a replacement.
+    fn hostile_names() -> Vec<u8> {
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        prop(&mut st, 0, b"\0\0\0\x01");
+        prop(&mut st, 0, b"\0\0\0\x02");
+        prop(&mut st, 7, b"x\0");
+        begin(&mut st, b"node{name");
+        st.extend(END_NODE.to_be_bytes());
+        begin(&mut st, b"n");
+        st.extend(END_NODE.to_be_bytes());
+        begin(&mut st, b"n");
+        st.extend(END_NODE.to_be_bytes());
+        begin(&mut st, b"");
+        st.extend(END_NODE.to_be_bytes());
+        begin(&mut st, &[b'q'; 256]);
+        st.extend(END_NODE.to_be_bytes());
+        st.extend(END_NODE.to_be_bytes());
+        blob(st, b"a=b;*/\0peeptree-name-2\0")
     }
 
     #[test]
     fn fit_images_are_paid_for() {
         let fit = sample(b"K", b"R");
         let mut paid = 0;
-        let f = images(&fit, &mut |n| {
-            paid += n;
-            Ok(())
-        })
+        let mut back = 0;
+        let f = images(
+            &fit,
+            &mut |n| {
+                paid += n;
+                Ok(())
+            },
+            &mut |n| back += n,
+        )
         .unwrap();
         assert_eq!(f.images.len(), 2);
-        assert!(paid >= 2 * IMAGE_COST);
-        let r = images(&fit, &mut |_| Err("used up".into())).err().unwrap();
+        // the records are kept, the parsed tree given back
+        assert!(paid - back >= 2 * IMAGE_COST && back > 0);
+        let r = images(&fit, &mut |_| Err("used up".into()), &mut nothing)
+            .err()
+            .unwrap();
         assert!(r.limit && r.message.ends_with("used up"));
     }
 
@@ -991,7 +1319,9 @@ pub mod tests {
             st.extend(END_NODE.to_be_bytes());
         }
         st.extend(END_NODE.to_be_bytes());
-        let r = parse(&blob(st, b"p\0"), &mut free).err().unwrap();
+        let r = parse(&blob(st, b"p\0"), &mut free, &mut nothing)
+            .err()
+            .unwrap();
         assert!(r.limit && r.message.contains("nodes"), "{}", r.message);
 
         let mut st = Vec::new();
@@ -1000,7 +1330,9 @@ pub mod tests {
             prop(&mut st, 0, b"");
         }
         st.extend(END_NODE.to_be_bytes());
-        let r = parse(&blob(st, b"p\0"), &mut free).err().unwrap();
+        let r = parse(&blob(st, b"p\0"), &mut free, &mut nothing)
+            .err()
+            .unwrap();
         assert!(r.limit && r.message.contains("properties"), "{}", r.message);
     }
 
@@ -1011,19 +1343,145 @@ pub mod tests {
         prop(&mut st, 0, b"\0\0\0\x01");
         st.extend(END_NODE.to_be_bytes());
         let good = blob(st, b"p\0");
-        assert!(parse(&good, &mut free).is_ok());
+        assert!(parse(&good, &mut free, &mut nothing).is_ok());
         // size_dt_struct one word short: END lies outside the block
         let mut short = good.clone();
         let n = u32::from_be_bytes(short[36..40].try_into().unwrap());
         short[36..40].copy_from_slice(&(n - 4).to_be_bytes());
-        assert!(parse(&short, &mut free).is_err());
+        assert!(parse(&short, &mut free, &mut nothing).is_err());
         // a block said to reach past the tree
         let mut long = good.clone();
         long[36..40].copy_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(
-            parse(&long, &mut free).err().unwrap().message,
+            parse(&long, &mut free, &mut nothing).err().unwrap().message,
             "structure block out of range"
         );
+    }
+
+    /// A small valid tree, and a way to set one of its header fields.
+    fn small() -> Vec<u8> {
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        prop(&mut st, 0, b"\0\0\0\x01");
+        st.extend(END_NODE.to_be_bytes());
+        blob(st, b"p\0")
+    }
+
+    fn set(dt: &mut [u8], field: usize, v: u32) {
+        dt[field..field + 4].copy_from_slice(&v.to_be_bytes());
+    }
+
+    fn refused(dt: &[u8]) -> String {
+        parse(dt, &mut free, &mut nothing).err().unwrap().message
+    }
+
+    #[test]
+    fn the_blocks_must_lie_apart_and_aligned() {
+        let dt = small();
+        assert!(parse(&dt, &mut free, &mut nothing).is_ok());
+        // the strings block said to start inside the structure block
+        let mut bad = dt.clone();
+        set(&mut bad, 12, 40 + 16 + 4);
+        set(&mut bad, 32, 4);
+        assert!(refused(&bad).contains("overlap"), "{}", refused(&bad));
+        // the structure block starting inside the header
+        let mut bad = dt.clone();
+        let len = u32::from_be_bytes(dt[36..40].try_into().unwrap());
+        set(&mut bad, 8, 36);
+        set(&mut bad, 36, len);
+        assert!(!refused(&bad).is_empty());
+        // misaligned blocks
+        let mut bad = dt.clone();
+        set(&mut bad, 16, 44);
+        assert!(refused(&bad).contains("aligned"));
+        let mut bad = dt.clone();
+        set(&mut bad, 8, 58);
+        assert!(refused(&bad).contains("aligned"));
+        // a header shorter than its version says
+        let mut bad = dt.clone();
+        set(&mut bad, 4, 30);
+        assert_eq!(refused(&bad), "short header");
+    }
+
+    #[test]
+    fn the_reservation_map_must_end_before_the_next_block() {
+        let dt = small();
+        // its only entry (before the structure block at 56) not zero: no
+        // terminating entry, it would run into the structure block
+        let mut bad = dt.clone();
+        bad[40] = 1;
+        assert!(refused(&bad).contains("terminating"), "{}", refused(&bad));
+        // a map placed at the end of the tree, running past it
+        let mut bad = dt.clone();
+        bad.resize(bad.len().next_multiple_of(8), 0);
+        let total = bad.len() as u32;
+        bad.extend([1u8; 8]);
+        set(&mut bad, 4, total + 8);
+        set(&mut bad, 16, total);
+        assert!(refused(&bad).contains("terminating"), "{}", refused(&bad));
+        // reservations are shown
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        st.extend(END_NODE.to_be_bytes());
+        let mut good = blob(st, b"");
+        // one entry before the terminating one: the blocks after move on
+        let mut moved = good[..40].to_vec();
+        moved.extend(0x1000_0000u64.to_be_bytes());
+        moved.extend(0x4000u64.to_be_bytes());
+        moved.extend(&good[40..]);
+        set(&mut moved, 4, good.len() as u32 + 16);
+        set(&mut moved, 8, 56 + 16);
+        let strings = u32::from_be_bytes(good[12..16].try_into().unwrap());
+        set(&mut moved, 12, strings + 16);
+        good = moved;
+        let dts = to_dts(&good, &mut free, &mut nothing, free, 1 << 20).unwrap();
+        assert!(
+            dts.text.contains("/memreserve/ 0x10000000 0x4000;\n"),
+            "{}",
+            dts.text
+        );
+    }
+
+    #[test]
+    fn what_reading_takes_is_given_back() {
+        // a tree refused for its size, and one read: either way all that
+        // was paid for the parsed tree comes back
+        let mut st = Vec::new();
+        begin(&mut st, b"");
+        for _ in 0..MAX_NODES {
+            begin(&mut st, b"n");
+            st.extend(END_NODE.to_be_bytes());
+        }
+        st.extend(END_NODE.to_be_bytes());
+        for dt in [blob(st, b"p\0"), small(), sample(b"K", b"R")] {
+            let (mut paid, mut back) = (0, 0);
+            let _ = to_dts(
+                &dt,
+                &mut |n| {
+                    paid += n;
+                    Ok(())
+                },
+                &mut |n| back += n,
+                free,
+                1 << 20,
+            );
+            assert_eq!(paid, back);
+            let (mut paid, mut back) = (0, 0);
+            let kept = images(
+                &dt,
+                &mut |n| {
+                    paid += n;
+                    Ok(())
+                },
+                &mut |n| back += n,
+            )
+            .map_or(0, |f| f.images.len() as u64);
+            // only the image records stay paid
+            assert_eq!(
+                paid - back,
+                kept * (IMAGE_COST + 9 * (MAX_TEXT as u64 + 16))
+            );
+        }
     }
 
     #[test]
@@ -1036,6 +1494,8 @@ pub mod tests {
         let mut paid = 0;
         let dts = to_dts(
             &dt,
+            &mut free,
+            &mut nothing,
             |n| {
                 paid += n;
                 Ok(())
@@ -1050,6 +1510,8 @@ pub mod tests {
         let mut left = 2 * DTS_CHUNK as u64;
         let dts = to_dts(
             &dt,
+            &mut free,
+            &mut nothing,
             |n| {
                 left = left.checked_sub(n).ok_or("used up")?;
                 Ok(())
@@ -1075,7 +1537,7 @@ pub mod tests {
         st.extend(END_NODE.to_be_bytes());
         st.extend(END_NODE.to_be_bytes());
         let fit = blob(st, b"description\0data\0");
-        let imgs = images(&fit, &mut free).unwrap().images;
+        let imgs = images(&fit, &mut free, &mut nothing).unwrap().images;
         assert_eq!(imgs.len(), 1);
         assert!(
             imgs[0].description.len() < MAX_TEXT + 50,

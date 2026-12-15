@@ -135,12 +135,12 @@ fn tar() {
 fn fit() {
     let sample = fit::tests::sample(b"KERNELDATA", b"RAMDISK");
     survives("fit", &sample, 5000, |d| {
-        if let Ok(f) = fit::images(d, &mut free) {
+        if let Ok(f) = fit::images(d, &mut free, &mut |_| {}) {
             for i in f.images {
                 assert!(i.offset.checked_add(i.len).unwrap() <= d.len() as u64);
             }
         }
-        let _ = fit::to_dts(d, free, 1 << 30);
+        let _ = fit::to_dts(d, &mut free, &mut |_| {}, free, 1 << 30);
     });
 }
 
@@ -502,10 +502,15 @@ fn parts_are_paid_for_before_any_is_looked_into() {
     let bw = binwalk::Binwalk::new();
     // what binwalk's results take for a while, and what the parts take
     let mut scratch = 0;
-    let found = parts(&bw, &data, &mut |c| {
-        scratch += c;
-        Ok(())
-    })
+    let found = parts(
+        &bw,
+        &data,
+        &mut |c| {
+            scratch += c;
+            Ok(())
+        },
+        &mut |_| {},
+    )
     .parts;
     let n = found.len() as u64;
     let kept: u64 = found
@@ -580,10 +585,15 @@ fn binwalk_stops_when_its_results_cannot_be_paid_for() {
     let bw = binwalk::Binwalk::new();
     // room for about ten results
     let mut left = 10 * (RESULT_COST + 100);
-    let found = parts(&bw, &data, &mut |n| {
-        left = left.checked_sub(n).ok_or("used up")?;
-        Ok(())
-    });
+    let found = parts(
+        &bw,
+        &data,
+        &mut |n| {
+            left = left.checked_sub(n).ok_or("used up")?;
+            Ok(())
+        },
+        &mut |_| {},
+    );
     let (at, why) = found.stopped.unwrap();
     assert_eq!(why, "used up");
     let results = found.parts.iter().filter(|p| p.name == "gzip").count();
@@ -606,4 +616,83 @@ fn binwalk_stops_when_its_results_cannot_be_paid_for() {
         .sum();
     let left = budget.left.load(Relaxed);
     assert!(left + kept <= 20_000, "{left} + {kept}");
+}
+
+/// Every device tree found in firmware `PEEPTREE_FW`, as `N.dtb` and our
+/// `N.dts`, written to directory `PEEPTREE_DUMP` (both must be set), to be
+/// checked against the real dtc:
+/// `PEEPTREE_FW=fw.bin PEEPTREE_DUMP=out cargo test dump_device_trees -- --ignored`
+#[test]
+#[ignore]
+fn dump_device_trees() {
+    let (Some(fw), Some(dir)) = (
+        std::env::var_os("PEEPTREE_FW"),
+        std::env::var_os("PEEPTREE_DUMP"),
+    ) else {
+        panic!("set PEEPTREE_FW and PEEPTREE_DUMP");
+    };
+    fn walk(data: &[u8], parts: &[PartTree], out: &mut Vec<(Vec<u8>, String)>) {
+        for pt in parts {
+            let input = bytes_of(data, &pt.part);
+            if let Some(Ok(dts)) = &pt.dts {
+                out.push((input.to_vec(), dts.text.clone()));
+            }
+            if let Some(Ok(d)) = &pt.decoded {
+                walk(&d.decoded.data, &d.inner, out);
+            }
+            if let Some(Ok(u)) = &pt.ubi {
+                for (v, inner) in &u.volumes {
+                    walk(&v.data, inner, out);
+                }
+            }
+            if let Some(sub) = &pt.sub {
+                walk(input, sub, out);
+            }
+        }
+    }
+    let data = std::fs::read(fw).unwrap();
+    let bw = binwalk::Binwalk::new();
+    let parts = analyze(&bw, &data, 0, &Budget::new(256 << 20, 4 << 30));
+    let mut found = Vec::new();
+    walk(&data, &parts, &mut found);
+    let dir = std::path::PathBuf::from(dir);
+    for (i, (dtb, dts)) in found.iter().enumerate() {
+        std::fs::write(dir.join(format!("{i}.dtb")), dtb).unwrap();
+        std::fs::write(dir.join(format!("{i}.dts")), dts).unwrap();
+    }
+    eprintln!("{} device trees", found.len());
+}
+
+#[test]
+fn many_device_trees_do_not_use_up_the_budget() {
+    // 100 small device trees and 20 refused for their size, in one file:
+    // what reading them took comes back, so the last is read as well
+    let mut st = Vec::new();
+    st.extend(1u32.to_be_bytes());
+    st.extend([0u8; 4]);
+    for _ in 0..fit::tests::MAX_NODES_FOR_TESTS {
+        st.extend(1u32.to_be_bytes());
+        st.extend(b"n\0\0\0");
+        st.extend(2u32.to_be_bytes());
+    }
+    st.extend(2u32.to_be_bytes());
+    let wide = fit::tests::blob_for_tests(st, b"p\0");
+    let small = fit::tests::sample(b"K", b"R");
+    let mut data = Vec::new();
+    for i in 0..120 {
+        data.resize(data.len().next_multiple_of(4096) + 4096, 0xFF);
+        data.extend(if i % 6 == 0 { &wide } else { &small });
+    }
+    data.resize(data.len().next_multiple_of(4096) + 4096, 0xFF);
+    let bw = binwalk::Binwalk::new();
+    // far less than 20 refused trees took while they were read
+    let budget = Budget::new(64 << 20, 16 << 20);
+    let before = budget.left.load(Relaxed);
+    let parts = analyze(&bw, &data, 0, &budget);
+    let used = before - budget.left.load(Relaxed);
+    let limits: Vec<_> = parts.iter().filter_map(|p| p.limit.as_deref()).collect();
+    assert!(limits.iter().all(|l| l.contains("more than")), "{limits:?}");
+    assert_eq!(limits.len(), 20);
+    // what stays is the parts and what is in them, not the parsed trees
+    assert!(used < 4 << 20, "{used}");
 }

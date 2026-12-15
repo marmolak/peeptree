@@ -185,6 +185,7 @@ pub fn parts(
     binwalk: &binwalk::Binwalk,
     data: &[u8],
     take: &mut dyn FnMut(u64) -> Result<(), String>,
+    give: &mut dyn FnMut(u64),
 ) -> Scanned {
     let mut why = None;
     let (results, stopped_at) = binwalk.scan_while(data, &mut |r| {
@@ -234,7 +235,7 @@ pub fn parts(
     // A FIT's images may lie after its device tree, which is all binwalk
     // measures: the part covers them too. They are read once, here.
     for p in parts.iter_mut().filter(|p| p.name == "dtb") {
-        let fit = fit::images(&data[p.offset as usize..total as usize], take);
+        let fit = fit::images(&data[p.offset as usize..total as usize], take, give);
         if let Ok(f) = &fit {
             p.len = p.len.max(f.extent().min(total - p.offset));
         }
@@ -461,6 +462,13 @@ impl Scratch<'_> {
         Ok(())
     }
 
+    /// Give back `n` bytes taken for memory freed already.
+    fn give(&self, n: u64) {
+        let n = n.min(self.held.get());
+        self.held.set(self.held.get() - n);
+        self.budget.give(n);
+    }
+
     /// Pay `n` bytes for good, from what is held first: the parts made of
     /// binwalk's results take the memory the results took.
     fn keep(&self, n: u64) -> Result<(), String> {
@@ -554,7 +562,8 @@ fn analyze(bw: &binwalk::Binwalk, data: &[u8], depth: u32, budget: &Budget) -> V
     // binwalk's results and FIT records are paid for until the parts made
     // of them are (paid_parts)
     let scratch = budget.scratch();
-    let Scanned { mut parts, stopped } = parts(bw, data, &mut |n| scratch.take(n));
+    let Scanned { mut parts, stopped } =
+        parts(bw, data, &mut |n| scratch.take(n), &mut |n| scratch.give(n));
     // Data that is one FIT and nothing else (a UBI kernel volume, a .itb
     // file): its images are the parts, without a level for the FIT itself.
     let mut out = match parts.as_mut_slice() {
@@ -645,9 +654,9 @@ fn part_tree(
     // a device tree inside a FIT); an uncompressed one is scanned as is.
     let scratch = budget.scratch();
     let fit_images = (part.name == "dtb").then(|| {
-        part.fit
-            .take()
-            .unwrap_or_else(|| fit::images(input, &mut |n| scratch.take(n)).map(|f| f.images))
+        part.fit.take().unwrap_or_else(|| {
+            fit::images(input, &mut |n| scratch.take(n), &mut |n| scratch.give(n)).map(|f| f.images)
+        })
     });
     let mut limit = None;
     let sub = match (part.name.as_str(), fit_images) {
@@ -668,8 +677,17 @@ fn part_tree(
     };
     drop(scratch);
     // A plain device tree (not a FIT) gets its source text.
-    let dts = (part.name == "dtb" && sub.is_none() && limit.is_none())
-        .then(|| fit::to_dts(input, |n| budget.take(n), budget.per_stream as usize));
+    let dts = (part.name == "dtb" && sub.is_none() && limit.is_none()).then(|| {
+        // the parsed tree for a while, the text for good
+        let scratch = budget.scratch();
+        fit::to_dts(
+            input,
+            &mut |n| scratch.take(n),
+            &mut |n| scratch.give(n),
+            |n| budget.take(n),
+            budget.per_stream as usize,
+        )
+    });
     PartTree {
         part,
         decoded,
@@ -1031,10 +1049,11 @@ fn attach(tree: &mut Tree, dir: usize, container: usize, parts: Vec<PartTree>, s
                 stats.dts += 1;
                 let mut description =
                     "device tree source, decompiled by peeptree (as dtc -I dtb -O dts)".to_string();
-                if dts.escaped > 0 {
+                if dts.renamed > 0 {
                     description.push_str(&format!(
-                        "; {} names have characters DTS does not allow, written as \\xNN",
-                        dts.escaped
+                        "; {} names DTS cannot hold (invalid or duplicate) renamed \
+                         peeptree-name-N, the names in the tree in comments",
+                        dts.renamed
                     ));
                 }
                 if let Some(why) = dts.cut {
@@ -1346,7 +1365,7 @@ mod tests {
         let mut data = vec![0u8; 4096];
         data.extend_from_slice(gz);
         let bw = binwalk::Binwalk::new();
-        let found = parts(&bw, &data, &mut |_| Ok(())).parts;
+        let found = parts(&bw, &data, &mut |_| Ok(()), &mut |_| {}).parts;
         assert!(
             found.iter().any(|p| p.offset == 4096 && p.name == "gzip"),
             "{:?}",
@@ -1362,7 +1381,7 @@ mod tests {
         assert_eq!(found[0].description, "4096 bytes of 0x00");
         // the same gzip alone is the whole file, still shown: it can be
         // decompressed
-        assert_eq!(parts(&bw, gz, &mut |_| Ok(())).parts.len(), 1);
+        assert_eq!(parts(&bw, gz, &mut |_| Ok(()), &mut |_| {}).parts.len(), 1);
     }
 }
 

@@ -261,17 +261,14 @@ ax53.bin.unpacked/
   text next to them, `NAME.dts`, in the form of `dtc -I dtb -O dts`: board
   model and `compatible`, memory, flash controllers and partitions,
   peripherals. Phandle references are shown as numbers.
-- Device trees and FITs are read without copying names or values, and only
-  within the structure and strings blocks the header gives (a block that
-  does not fit is refused, not stretched to the end of the data); property
-  names must end with a NUL inside the strings block, within 256 bytes. A
-  tree with more than 100,000 nodes or 1,000,000 properties is not read
-  (real ones have hundreds), and this counts as a limit. A FIT is read once
-  per part. Text fields of FIT images in the manifest are cut to 256 bytes.
-- In `.dts` text, a node or property name with characters the DTS syntax
-  does not allow (a newline, `{`, `;`, ...) is written with them as `\xNN`,
-  so the text always shows the tree's real structure; the `.dts` file's
-  description in the manifest says how many names needed it.
+- Device trees and FITs are read without copying names or values, checked
+  against the format's layout (blocks within the tree, aligned, not
+  overlapping, the memory reservation map terminated) and limited to
+  100,000 nodes and 1,000,000 properties; a FIT is read once per part. The
+  `.dts` text is always valid DTS: names it cannot hold (bad characters,
+  duplicates) are written as `peeptree-name-N` after a comment with the
+  name in the tree. Every rule, and how it is tested against the real
+  `dtc`, is in [docs/device-tree.md](docs/device-tree.md).
 - For all of these:
   - Files have the owner, permissions and modification time the image
     records (in the view without write and execute bits; the full mode is in
