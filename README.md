@@ -204,7 +204,8 @@ ax53.bin.unpacked/
     name (512 bytes plus twice its path, plus 256 bytes for each directory
     above it, more than they take). When the budget runs out, the rest of the
     archive is not read, or the rest of the data is one part not looked
-    into, and this is reported as a limit. A SquashFS image pays for all
+    into, and this is reported as a limit. The parts found in data are all
+    paid for as soon as they are found, before any is decompressed. A SquashFS image pays for all
     its files and directories, by the count in its header, before it is
     opened, as the library that reads it holds them all at once.
   - The `.dts` text of device trees is paid for as it is written, like
@@ -212,6 +213,9 @@ ax53.bin.unpacked/
     either ends with a comment saying so, and the limit is reported.
   - Peak memory is thus about `--unpack-mem-mib` + `--unpack-max-mib` + the
     decoders, plus the list of files.
+  - The static Linux binary allocates with mimalloc: musl's own malloc holds
+    on to memory freed by the short-lived buffers of unpacking (20,000 small
+    gzip parts: 452 MiB instead of 62 MiB).
 - binwalk sizes a part it cannot measure up to the next part it trusts; parts
   of low confidence (such as AES or CRC tables) say so in their description.
 - SquashFS images are opened with [backhand](https://github.com/wcampbell0x2a/backhand)

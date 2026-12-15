@@ -34,3 +34,8 @@ lto = true
 # debug builds: the tests that scan damaged firmware run 100 times faster.
 [profile.dev.package."*"]
 opt-level = 2
+
+# musl's malloc keeps memory freed by short-lived buffers (a firmware with
+# 20,000 small gzip parts: 452 MiB instead of 62 MiB, and twice as slow)
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }

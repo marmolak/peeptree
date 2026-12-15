@@ -530,41 +530,47 @@ fn part_tree(
 
 /// The parts of `data` that can be shown, each paid for from the budget
 /// (a node in the view takes memory even when it holds no data of its
-/// own). When the budget runs out, what is left from the first part not
+/// own), all of them as soon as the list exists, before any is looked
+/// into. When the budget runs out, what is left from the first part not
 /// paid for is one part that is not looked into.
 fn paid_parts(
     bw: &binwalk::Binwalk,
     data: &[u8],
-    parts: Vec<Part>,
+    mut parts: Vec<Part>,
     depth: u32,
     budget: &Budget,
 ) -> Vec<PartTree> {
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
-        if let Err(why) = budget.take(image::ENTRY_COST) {
-            let offset = part.offset;
-            let len = data.len() as u64 - offset.min(data.len() as u64);
-            out.push(PartTree {
-                part: Part {
-                    offset,
-                    len,
-                    name: "unknown".into(),
-                    description: format!("{len} bytes not looked into: {why}"),
-                    label: None,
-                },
-                decoded: None,
-                image: None,
-                ubi: None,
-                sub: None,
-                dts: None,
-                limit: Some(format!(
-                    "the parts from offset {offset} on are not shown: {why}"
-                )),
-            });
-            break;
-        }
-        out.push(part_tree(bw, data, part, depth, budget));
+    let mut rest = None;
+    let unpaid =
+        (0..parts.len()).find_map(|i| budget.take(image::ENTRY_COST).err().map(|e| (i, e)));
+    if let Some((i, why)) = unpaid {
+        let offset = parts[i].offset;
+        parts.truncate(i);
+        parts.shrink_to_fit();
+        let len = data.len() as u64 - offset.min(data.len() as u64);
+        rest = Some(PartTree {
+            part: Part {
+                offset,
+                len,
+                name: "unknown".into(),
+                description: format!("{len} bytes not looked into: {why}"),
+                label: None,
+            },
+            decoded: None,
+            image: None,
+            ubi: None,
+            sub: None,
+            dts: None,
+            limit: Some(format!(
+                "the parts from offset {offset} on are not shown: {why}"
+            )),
+        });
     }
+    let mut out: Vec<PartTree> = parts
+        .into_iter()
+        .map(|part| part_tree(bw, data, part, depth, budget))
+        .collect();
+    out.extend(rest);
     out
 }
 

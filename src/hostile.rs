@@ -487,3 +487,26 @@ fn parts_are_paid_for() {
     assert!(last.limit.as_deref().unwrap().contains("are not shown"));
     assert_eq!(last.part.offset + last.part.len, data.len() as u64);
 }
+
+#[test]
+fn parts_are_paid_for_before_any_is_looked_into() {
+    // ten gzip parts and the gaps between them
+    let gz: &[u8] = &[
+        0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xcb, 0x48, 0xcd, 0xc9, 0xc9,
+        0xe7, 0x02, 0x00, 0x20, 0x30, 0x3a, 0x36, 0x06, 0x00, 0x00, 0x00,
+    ];
+    let mut data = Vec::new();
+    for _ in 0..10 {
+        data.extend_from_slice(gz);
+        data.extend_from_slice(&[0; 6]);
+    }
+    let bw = binwalk::Binwalk::new();
+    let n = parts(&bw, &data).len() as u64;
+    // room for the parts and nothing else: all are shown (what is found in
+    // them is not), none is cut off by the decompression of those before it
+    let budget = Budget::new(1 << 20, n * image::ENTRY_COST);
+    let got = analyze(&bw, &data, 0, &budget);
+    assert_eq!(got.len() as u64, n);
+    assert!(got.iter().all(|p| p.limit.is_none()));
+    assert!(got.iter().any(|p| matches!(&p.decoded, Some(Err(f)) if f.limit)));
+}

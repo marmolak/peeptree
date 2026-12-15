@@ -1,3 +1,10 @@
+/// On Linux (static, musl) memory comes from mimalloc: musl's own malloc
+/// holds on to memory freed by the short-lived buffers of unpacking, so
+/// the process grew far beyond what --unpack keeps.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod cpio;
 mod decode;
 mod ext;
