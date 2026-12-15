@@ -58,7 +58,8 @@ fn text(bytes: &[u8]) -> Value {
     }
 }
 
-/// Write the index to `path`, a new empty file made before the scan.
+/// Write the index to `path`, a new empty file made before the scan, and
+/// check it.
 pub fn write(
     path: &Path,
     rows: impl Iterator<Item = Row>,
@@ -159,7 +160,21 @@ pub fn write_into(
     }
     tx.commit()?;
     db.execute_batch(INDEXES)?;
-    Ok(())
+    check(db)
+}
+
+/// SQLite's own check of the finished database (the structure, not every
+/// index entry: quick enough for millions of rows).
+fn check(db: &Connection) -> rusqlite::Result<()> {
+    let result: String = db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if result == "ok" {
+        Ok(())
+    } else {
+        Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+            Some(format!("the written index fails SQLite's check: {result}")),
+        ))
+    }
 }
 
 #[cfg(test)]

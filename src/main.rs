@@ -190,6 +190,70 @@ fn create_output(path: &Path, source: &Path) -> Result<File, Box<dyn Error>> {
         .map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
+/// An output (manifest, error report, index) is written as `NAME.partial`
+/// and gets its name only when it is complete and on disk, so a file under
+/// the name asked for is never half written, whatever ends the run (a
+/// crash, `kill -9`, a power cut). The partial file is deleted when the run
+/// fails or is interrupted.
+struct Output {
+    path: PathBuf,
+    partial: PathBuf,
+}
+
+impl Output {
+    /// Made before the scan, so a bad path fails first. Neither name may
+    /// exist yet.
+    fn create(path: &Path, source: &Path) -> Result<(Output, File), Box<dyn Error>> {
+        ensure_outside(path, source)?;
+        if path.symlink_metadata().is_ok() {
+            return Err(format!("{}: already exists", path.display()).into());
+        }
+        let mut partial = path.as_os_str().to_owned();
+        partial.push(".partial");
+        let partial = PathBuf::from(partial);
+        let file = create_output(&partial, source)?;
+        signals::remove_on_interrupt(partial.clone());
+        Ok((
+            Output {
+                path: path.to_path_buf(),
+                partial,
+            },
+            file,
+        ))
+    }
+
+    /// Flush the written file to disk and give it its name. An existing
+    /// file of that name is never replaced: the name is added as a hard
+    /// link, or, on file systems without them (exFAT), by renaming after
+    /// checking that the name is free.
+    fn commit(&self) -> Result<(), Box<dyn Error>> {
+        let fail = |e: io::Error| format!("{}: {e}", self.path.display());
+        File::open(&self.partial)
+            .and_then(|f| f.sync_all())
+            .map_err(fail)?;
+        match std::fs::hard_link(&self.partial, &self.path) {
+            Ok(()) => std::fs::remove_file(&self.partial).map_err(fail)?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(format!("{}: already exists", self.path.display()).into())
+            }
+            Err(_) => {
+                if self.path.symlink_metadata().is_ok() {
+                    return Err(format!("{}: already exists", self.path.display()).into());
+                }
+                std::fs::rename(&self.partial, &self.path).map_err(fail)?;
+            }
+        }
+        // the new name on disk too (not every file system can sync a
+        // directory: best effort)
+        let dir = match self.path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let _ = File::open(dir).and_then(|d| d.sync_all());
+        Ok(())
+    }
+}
+
 /// Deletes the temporary files when run() ends, however it ends.
 struct RemoveTempFiles;
 
@@ -232,8 +296,8 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     }
 
     // Fail before the (possibly long) scan, not after it.
-    let manifest_file = match &cli.manifest {
-        Some(path) => Some(create_output(path, &source)?),
+    let mut manifest_out = match &cli.manifest {
+        Some(path) => Some(Output::create(path, &source)?),
         None => None,
     };
     let report_path = cli.error_report.clone().or_else(|| {
@@ -243,8 +307,8 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
             PathBuf::from(p)
         })
     });
-    let report_file = match &report_path {
-        Some(path) => Some(create_output(path, &source)?),
+    let mut report_out = match &report_path {
+        Some(path) => Some(Output::create(path, &source)?),
         None => None,
     };
     let index_path = cli.index.clone().or_else(|| {
@@ -254,10 +318,11 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
             PathBuf::from(p)
         })
     });
-    // made now so a bad path fails before the scan; SQLite fills it later
-    if let Some(path) = &index_path {
-        create_output(path, &source)?;
-    }
+    // SQLite fills it later
+    let index_out = match &index_path {
+        Some(path) => Some(Output::create(path, &source)?.0),
+        None => None,
+    };
 
     if let Some(mp) = &cli.mountpoint {
         check_mountpoint(mp)?;
@@ -272,7 +337,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     let t0 = Instant::now();
     let guard = guard::AtimeGuard::new(cli.allow_atime);
     let mut tree = tree::Tree::new(fold_case);
-    let open_store = || store_file(index_path.as_deref(), &source);
+    let open_store = || store_file(index_out.as_ref().map(|o| o.partial.as_path()), &source);
     let switch = Switch::new(threshold, &open_store, cli.add_ext);
     let res = walk::walk(
         &source,
@@ -291,6 +356,11 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
             (None, "memory".to_string(), files, renamed, ext_added)
         }
         Outcome::Sqlite { db, path, temp } => {
+            // the index's own name, not the one it has while it is written
+            let path = match &index_out {
+                Some(out) if !temp => out.path.clone(),
+                _ => path,
+            };
             let db = db.map_err(|e| format!("{}: {e}", path.display()))?;
             let store = store::finish(db, source.clone(), fold_case, cli.names)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -466,20 +536,20 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
             .as_ref()
             .map(|p| p.as_os_str().as_bytes().to_vec()),
     };
-    if let (Some(path), Some(f)) = (&report_path, report_file) {
+    // All outputs are written first, then given their names, the manifest
+    // last: when it is there, so is the rest.
+    if let Some((_, f)) = report_out.as_mut() {
         manifest::write_report(BufWriter::new(f), &status, &res.errors, &problems)?;
-        eprintln!("peeptree: error report written to {}", path.display());
     }
-    if let Some(path) = &index_path {
+    if let Some(out) = &index_out {
         let rows = manifest::tree_rows(&tree);
         match &store {
-            None => index::write(path, rows, &status, &res.errors, &problems),
+            None => index::write(&out.partial, rows, &status, &res.errors, &problems),
             Some(st) => st.with_db(|db| {
                 index::write_into(db, Some(&source), rows, &status, &res.errors, &problems)
             }),
         }
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-        eprintln!("peeptree: index written to {}", path.display());
+        .map_err(|e| format!("{}: {e}", out.path.display()))?;
     }
     // the manifest's rows: the store's files first, as in memory
     let rows = || -> Box<dyn Iterator<Item = io::Result<manifest::Row>> + '_> {
@@ -492,9 +562,18 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
             ),
         }
     };
-    if let (Some(path), Some(f)) = (&cli.manifest, manifest_file) {
+    if let Some((_, f)) = manifest_out.as_mut() {
         manifest::write(BufWriter::new(f), rows(), &status)?;
-        eprintln!("peeptree: manifest written to {}", path.display());
+    }
+    for (out, what) in [
+        (report_out.map(|o| o.0), "error report"),
+        (index_out, "index"),
+        (manifest_out.map(|o| o.0), "manifest"),
+    ] {
+        if let Some(out) = out {
+            out.commit()?;
+            eprintln!("peeptree: {what} written to {}", out.path.display());
+        }
     }
     if !status.complete() {
         let unpack_errors = status.unpack_errors.unwrap_or(0);
@@ -878,4 +957,39 @@ fn mount(
     drop(session);
     eprintln!("peeptree: unmounted");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn outputs_get_their_name_only_when_complete() {
+        let dir = std::env::temp_dir().join(format!("peeptree-out-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = Path::new("/nonexistent-source");
+        let path = dir.join("manifest.tsv");
+        let (out, mut f) = Output::create(&path, source).unwrap();
+        f.write_all(b"rows\n").unwrap();
+        // while it is written, only the partial file is there
+        assert!(!path.exists());
+        assert!(out.partial.exists());
+        assert_eq!(
+            out.partial.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        out.commit().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"rows\n");
+        assert!(!out.partial.exists());
+        // an existing output is never replaced
+        assert!(Output::create(&path, source).is_err());
+        let other = dir.join("report.tsv");
+        let (out, _) = Output::create(&other, source).unwrap();
+        std::fs::write(&other, b"someone else's").unwrap();
+        assert!(out.commit().is_err());
+        assert_eq!(std::fs::read(&other).unwrap(), b"someone else's");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
