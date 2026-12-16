@@ -132,6 +132,7 @@ pub struct Stats {
     /// Images and archives (SquashFS, cpio, tar) opened, and what they hold.
     pub images: u64,
     pub fs_files: u64,
+    /// Their data in memory (hard links share it, counted once).
     pub fs_bytes: u64,
     pub fs_symlinks: u64,
     /// Devices, FIFOs, sockets: listed in _not_shown.txt.
@@ -669,7 +670,7 @@ fn part_tree(
         _ => None,
     };
     let ubi = (part.name == "ubi" && !too_deep).then(|| {
-        ubi::read(input, take).map(|u| UbiTree {
+        ubi::read(input, take, |n| budget.give(n)).map(|u| UbiTree {
             peb_size: u.peb_size,
             skipped: u.skipped,
             omitted: u.omitted,
@@ -855,6 +856,8 @@ fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, st
         problem(tree, stats, dir, None, false, p.clone());
     }
     let mut problems = img.problems;
+    // data shared by hard links is in memory once
+    let mut counted = std::collections::HashSet::new();
     if let Some(why) = img.stopped {
         stats.fs_omitted += 1;
         problem(tree, stats, dir, None, true, why.clone());
@@ -873,7 +876,9 @@ fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, st
             }
             image::EntryKind::File(data) => {
                 stats.fs_files += 1;
-                stats.fs_bytes += data.len() as u64;
+                if counted.insert(std::sync::Arc::as_ptr(&data)) {
+                    stats.fs_bytes += data.len() as u64;
+                }
                 Kind::FsFile {
                     container: image,
                     data,

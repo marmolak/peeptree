@@ -2,6 +2,8 @@
 //! (SquashFS, cpio, tar), as a flat list of entries that unpack.rs turns
 //! into a directory tree.
 
+use std::sync::Arc;
+
 /// Owner, permission bits and mtime of an entry, as stored in the image.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Meta {
@@ -14,7 +16,9 @@ pub struct Meta {
 
 pub enum EntryKind {
     Dir,
-    File(Vec<u8>),
+    /// A file's data; shared by the hard links of a file, which are paid
+    /// for once.
+    File(Arc<Vec<u8>>),
     Symlink(Vec<u8>),
     /// A device, FIFO or socket: listed, not shown as a file.
     Special(String),

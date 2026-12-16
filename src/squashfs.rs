@@ -75,7 +75,7 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
             BackhandInnerNode::File(file) => match b.take(file.file_len() as u64) {
                 Err(why) => EntryKind::OverLimit(why),
                 Ok(()) => match fs.file_data(file) {
-                    Ok(bytes) => EntryKind::File(bytes),
+                    Ok(bytes) => EntryKind::File(std::sync::Arc::new(bytes)),
                     Err(e) => EntryKind::Omitted(format!("cannot be read: {e}")),
                 },
             },
@@ -138,7 +138,7 @@ pub mod tests {
         assert!(matches!(find(b"").kind, EntryKind::Dir));
         assert!(matches!(find(b"etc").kind, EntryKind::Dir));
         match &find(b"etc/passwd").kind {
-            EntryKind::File(d) => assert_eq!(d, b"root:x:0:0::/root:/bin/ash\n"),
+            EntryKind::File(d) => assert_eq!(**d, b"root:x:0:0::/root:/bin/ash\n"),
             _ => panic!("not a file"),
         }
         assert_eq!(find(b"etc/passwd").meta.mode, 0o644);

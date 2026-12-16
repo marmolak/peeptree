@@ -4,6 +4,7 @@
 use crate::image::{clean_path, symlink, Builder, EntryKind, Image, Meta};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
+use std::sync::Arc;
 use tar::EntryType;
 
 /// Read the archive in `data`. `take(n)` is asked before each file of `n`
@@ -47,14 +48,10 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
                     .and_then(|t| t.ok())
                     .and_then(|t| files.get(&t).copied())
                 {
+                    // the same data, not a copy: paid for once, with the file
                     Some(i) => match &b.entries[i].kind {
-                        EntryKind::File(d) => {
-                            let d = d.clone();
-                            match b.take(d.len() as u64) {
-                                Ok(()) => EntryKind::File(d),
-                                Err(why) => EntryKind::OverLimit(why),
-                            }
-                        }
+                        EntryKind::File(d) => EntryKind::File(Arc::clone(d)),
+                        EntryKind::OverLimit(why) => EntryKind::OverLimit(why.clone()),
                         _ => EntryKind::Omitted("hard link to a file that is not shown".into()),
                     },
                     None => EntryKind::Omitted(format!(
@@ -73,7 +70,7 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
                     Ok(()) => {
                         let mut d = Vec::with_capacity(size as usize);
                         match e.read_to_end(&mut d) {
-                            Ok(_) => EntryKind::File(d),
+                            Ok(_) => EntryKind::File(Arc::new(d)),
                             Err(err) => EntryKind::Omitted(format!("cannot be read: {err}")),
                         }
                     }
@@ -86,7 +83,8 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
             | EntryType::GNULongLink => continue,
             other => EntryKind::Omitted(format!("unsupported tar entry type {other:?}")),
         };
-        let is_file = matches!(kind, EntryKind::File(_));
+        // a file, or one not read for a limit: hard links to it get the same
+        let is_file = matches!(kind, EntryKind::File(_) | EntryKind::OverLimit(_));
         let idx = b.entries.len();
         if b.push(&raw_path, meta, kind) && is_file {
             if let Ok(path) = clean_path(&raw_path) {
@@ -147,7 +145,7 @@ pub mod tests {
         let find = |p: &[u8]| img.entries.iter().find(|e| e.path == p);
         assert!(matches!(find(b"etc").unwrap().kind, EntryKind::Dir));
         let net = find(b"etc/config/network").unwrap();
-        assert!(matches!(&net.kind, EntryKind::File(d) if d == b"config interface 'lan'\n"));
+        assert!(matches!(&net.kind, EntryKind::File(d) if **d == b"config interface 'lan'\n"));
         assert_eq!(net.meta.mode, 0o640);
         assert!(
             matches!(&find(b"etc/hosts.lnk").unwrap().kind, EntryKind::File(d) if d.starts_with(b"config"))
@@ -157,6 +155,57 @@ pub mod tests {
         );
         let long = format!("{}/file", "d".repeat(150));
         assert!(find(long.as_bytes()).is_some(), "GNU long name");
+    }
+
+    /// A big file and a hard link to it, after a small file.
+    fn linked() -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut add = |path: &str, t: EntryType, data: &[u8], link: Option<&str>| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(t);
+            h.set_size(data.len() as u64);
+            if let Some(l) = link {
+                h.set_link_name(l).unwrap();
+            }
+            b.append_data(&mut h, path, data).unwrap();
+        };
+        add("small", EntryType::Regular, b"x", None);
+        add("big", EntryType::Regular, &[7; 1000], None);
+        add("link", EntryType::Link, b"", Some("big"));
+        b.into_inner().unwrap()
+    }
+
+    /// What the data of files asks of `take`, in all (entries' costs left out).
+    fn data_paid(archive: &[u8], left: u64) -> (Image, u64) {
+        let (mut left, mut paid) = (left, 0);
+        let img = read(archive, |n| {
+            if n >= 1000 {
+                left = left.checked_sub(n).ok_or("over the limit")?;
+                paid += n;
+            }
+            Ok(())
+        })
+        .unwrap();
+        (img, paid)
+    }
+
+    #[test]
+    fn hard_links_share_the_data_they_link_to() {
+        // room for the big file once: the link is not a copy, and costs nothing more
+        let (img, paid) = data_paid(&linked(), 1000);
+        assert_eq!(paid, 1000);
+        let (EntryKind::File(big), EntryKind::File(link)) =
+            (&img.entries[1].kind, &img.entries[2].kind)
+        else {
+            panic!("both shown");
+        };
+        assert!(Arc::ptr_eq(big, link));
+        // no room: a link to a file not read for a limit is not read for it either
+        let (img, paid) = data_paid(&linked(), 999);
+        assert_eq!(paid, 0);
+        for e in &img.entries[1..] {
+            assert!(matches!(&e.kind, EntryKind::OverLimit(w) if w == "over the limit"));
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::walk::Found;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
+use std::sync::Arc;
 
 /// Index of the root directory.
 pub const ROOT: usize = 0;
@@ -44,10 +45,10 @@ pub enum Kind {
     /// could not be unpacked.
     Note { container: usize, text: String },
     /// A file inside the image or archive (SquashFS, cpio, tar) in node
-    /// `container`, held in memory.
+    /// `container`, held in memory; hard links of a file share its data.
     FsFile {
         container: usize,
-        data: Vec<u8>,
+        data: Arc<Vec<u8>>,
         meta: FsMeta,
         /// Path inside the image.
         fs_path: Vec<u8>,
@@ -291,7 +292,7 @@ impl Tree {
             },
             Kind::Blob { data, .. } => Data::Mem(data),
             Kind::Note { text, .. } => Data::Mem(text.as_bytes()),
-            Kind::FsFile { data, .. } => Data::Mem(data),
+            Kind::FsFile { data, .. } => Data::Mem(data.as_slice()),
             Kind::Dir { .. } | Kind::Symlink { .. } => return None,
         })
     }

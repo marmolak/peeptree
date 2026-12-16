@@ -222,8 +222,10 @@ ax53.bin.unpacked/
     result binwalk finds, before binwalk keeps it (binwalk stops when the
     budget runs out, and the rest of the data is one part not looked into,
     reported as a limit), the nodes and properties of a device tree as they
-    are read, and the records of a FIT's images (by the exact length of
-    their texts, before they are made). A part made of a result
+    are read, the records of a FIT's images (by the exact length of
+    their texts, before they are made), and the index of a UBI image's
+    blocks (160 bytes a block, measured at most 123, before it is made). A
+    part made of a result
     takes over what the result was paid. (binwalk is vendored with this one
     change, see `vendor/binwalk/PEEPTREE.md`.)
   - Peak memory is thus about `--unpack-mem-mib` + `--unpack-max-mib` + the
@@ -242,7 +244,9 @@ ax53.bin.unpacked/
   Linux kernel) and tar archives (ustar, GNU and pax, such as OpenWrt
   sysupgrade images and configuration backups) are opened the same way.
   Hard links get the data of the file they link to (in cpio, a file is its
-  device and inode together); directories an archive does not list are made
+  device and inode together): the same data, not a copy, so it is paid for
+  once; a link to a file not read for a limit is not read for that limit
+  either. Directories an archive does not list are made
   for the files in them; paths with `..` are not shown, and neither are
   paths longer than 4096 bytes or deeper than 256 directories, nor symbolic
   links to a target longer than 4096 bytes (these count as limits). A damaged or cut-off

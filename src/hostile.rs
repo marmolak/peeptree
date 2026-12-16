@@ -158,14 +158,18 @@ fn ubi() {
     img.extend(block(1, 1, 3, true, &vec![b'B'; PEB - DATA]));
     img.extend(block(1, 0, 4, true, &vec![b'A'; PEB - DATA]));
     survives("ubi", &img, 2000, |d| {
-        let _ = ubi::read(d, |n| {
-            // what a volume may take is asked first; refuse the absurd
-            if n > 64 << 20 {
-                Err("too big".into())
-            } else {
-                Ok(())
-            }
-        });
+        let _ = ubi::read(
+            d,
+            |n| {
+                // what a volume may take is asked first; refuse the absurd
+                if n > 64 << 20 {
+                    Err("too big".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        );
     });
 }
 

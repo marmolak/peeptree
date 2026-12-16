@@ -343,9 +343,18 @@ fn read_tree<'a>(
     if total < header || data.len() < header {
         return Err("short header".into());
     }
-    // Read only what the header says the tree takes (all there is when the
-    // data is cut short); property values are ranges of this.
-    let data = &data[..total.min(data.len())];
+    // A tree cut short is refused, also when what is missing is only free
+    // space after its blocks: what is read is the whole tree, or nothing.
+    if total > data.len() {
+        return Err(format!(
+            "cut short: the header says {total} bytes, {} are there",
+            data.len()
+        )
+        .into());
+    }
+    // Read only what the header says the tree takes; property values are
+    // ranges of this.
+    let data = &data[..total];
     if !off_rsvmap.is_multiple_of(8) || !off_struct.is_multiple_of(4) {
         return Err("a block is not aligned (reservation map to 8 bytes, structure to 4)".into());
     }
@@ -2008,5 +2017,26 @@ pub mod tests {
         assert!(check(100, 100).contains("not readable as version 17"));
         assert!(check(15, 2).contains("before 16"));
         assert!(check(1, 1).contains("before 16"));
+    }
+
+    #[test]
+    fn a_tree_cut_short_is_refused() {
+        // free space after the blocks, cut off: every block is whole, but
+        // the tree is not
+        let mut dt = small();
+        let whole = dt.len();
+        dt.extend([0; 64]);
+        let total = dt.len() as u32;
+        set(&mut dt, 4, total);
+        assert!(parse(&dt, &mut free, &mut nothing).is_ok());
+        let cut = &dt[..whole];
+        let why = parse(cut, &mut free, &mut nothing).err().unwrap().message;
+        assert_eq!(
+            why,
+            format!(
+                "cut short: the header says {} bytes, {whole} are there",
+                whole + 64
+            )
+        );
     }
 }

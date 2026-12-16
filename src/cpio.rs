@@ -4,6 +4,7 @@
 
 use crate::image::{special_kind, symlink, Builder, EntryKind, Image, Meta};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const TRAILER: &[u8] = b"TRAILER!!!";
 
@@ -92,6 +93,8 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
     // newc stores a hard-linked file's data only with its last link
     // (device, inode) -> entries
     let mut links: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+    // (device, inode) -> why its data was not read (a limit)
+    let mut refused: HashMap<(u64, u64), String> = HashMap::new();
     let mut pos = 0;
     while !b.stopped() {
         let rest = &data[pos..];
@@ -150,8 +153,13 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
                     }
                 }
                 match b.take(body.len() as u64) {
-                    Ok(()) => EntryKind::File(body.to_vec()),
-                    Err(why) => EntryKind::OverLimit(why),
+                    Ok(()) => EntryKind::File(Arc::new(body.to_vec())),
+                    Err(why) => {
+                        if let Some(key) = link {
+                            refused.insert(key, why.clone());
+                        }
+                        EntryKind::OverLimit(why)
+                    }
                 }
             }
             t => match special_kind(h.mode) {
@@ -166,27 +174,24 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
             }
         }
     }
-    // Give every link of a hard-linked file the data its last link carries.
-    for idx in links.into_values().filter(|v| v.len() > 1) {
-        let Some(&src) = idx
-            .iter()
-            .rev()
-            .find(|&&i| matches!(&b.entries[i].kind, EntryKind::File(d) if !d.is_empty()))
-        else {
+    // Give every link of a hard-linked file the data its last link carries:
+    // the same data, not a copy, so it is paid for once. When that data was
+    // not read for a limit, neither are the links.
+    for (key, idx) in links.into_iter().filter(|(_, v)| v.len() > 1) {
+        let data = idx.iter().rev().find_map(|&i| match &b.entries[i].kind {
+            EntryKind::File(d) if !d.is_empty() => Some(EntryKind::File(Arc::clone(d))),
+            _ => None,
+        });
+        let Some(carried) = data.or_else(|| refused.remove(&key).map(EntryKind::OverLimit)) else {
             continue;
         };
-        let EntryKind::File(content) = &b.entries[src].kind else {
-            unreachable!()
-        };
-        let content = content.clone();
         for &i in &idx {
-            if let EntryKind::File(d) = &b.entries[i].kind {
-                if d.is_empty() && i != src {
-                    b.entries[i].kind = match b.take(content.len() as u64) {
-                        Ok(()) => EntryKind::File(content.clone()),
-                        Err(why) => EntryKind::OverLimit(why),
-                    };
-                }
+            if matches!(&b.entries[i].kind, EntryKind::File(d) if d.is_empty()) {
+                b.entries[i].kind = match &carried {
+                    EntryKind::File(d) => EntryKind::File(Arc::clone(d)),
+                    EntryKind::OverLimit(why) => EntryKind::OverLimit(why.clone()),
+                    _ => unreachable!(),
+                };
             }
         }
     }
@@ -264,12 +269,52 @@ pub mod tests {
         assert!(
             matches!(&find(b"dev/console").kind, EntryKind::Special(w) if w == "character device")
         );
-        assert!(matches!(&find(b"init").kind, EntryKind::File(d) if d == b"#!/bin/sh\n"));
+        assert!(matches!(&find(b"init").kind, EntryKind::File(d) if **d == b"#!/bin/sh\n"));
         assert_eq!(find(b"init").meta.mode, 0o755);
         assert!(matches!(&find(b"sbin/init").kind, EntryKind::Symlink(t) if t == b"/init"));
         // the hard link without data gets its partner's
-        assert!(matches!(&find(b"a").kind, EntryKind::File(d) if d == b"shared"));
+        assert!(matches!(&find(b"a").kind, EntryKind::File(d) if **d == b"shared"));
         assert!(matches!(&find(b"../evil").kind, EntryKind::Omitted(_)));
+    }
+
+    #[test]
+    fn hard_links_share_the_data_they_link_to() {
+        // newc: the data comes with the last link
+        let mut a = newc("a", 0o100644, 6, 3, b"");
+        a.extend(newc("b", 0o100644, 6, 3, b""));
+        a.extend(newc("c", 0o100644, 6, 3, &[7; 1000]));
+        a.extend(newc(TRAILER_STR, 0, 0, 1, b""));
+        let read_with = |mut left: u64| {
+            let mut paid = 0;
+            let img = read(&a, |n| {
+                if n >= 1000 {
+                    left = left.checked_sub(n).ok_or("over the limit")?;
+                    paid += n;
+                }
+                Ok(())
+            })
+            .unwrap();
+            (img, paid)
+        };
+        // room for the data once: every link shows it, not a copy of it
+        let (img, paid) = read_with(1000);
+        assert_eq!(paid, 1000);
+        let data: Vec<&Arc<Vec<u8>>> = img
+            .entries
+            .iter()
+            .map(|e| match &e.kind {
+                EntryKind::File(d) => d,
+                _ => panic!("every link shown"),
+            })
+            .collect();
+        assert_eq!(data[0].len(), 1000);
+        assert!(data.iter().all(|d| Arc::ptr_eq(d, data[0])));
+        // no room: no link is shown empty, all are not read for the limit
+        let (img, paid) = read_with(999);
+        assert_eq!(paid, 0);
+        for e in &img.entries {
+            assert!(matches!(&e.kind, EntryKind::OverLimit(w) if w == "over the limit"));
+        }
     }
 
     #[test]
@@ -283,7 +328,7 @@ pub mod tests {
         a.extend(b"abc\0hi");
         let img = read(&a, |_| Ok(())).unwrap();
         assert_eq!(img.format, "cpio (odc)");
-        assert!(matches!(&img.entries[0].kind, EntryKind::File(d) if d == b"hi"));
+        assert!(matches!(&img.entries[0].kind, EntryKind::File(d) if **d == b"hi"));
         assert_eq!(img.entries[0].path, b"abc");
     }
 
@@ -337,6 +382,6 @@ pub mod tests {
         assert_eq!(img.problems.len(), 1, "{:?}", img.problems);
         assert!(img.problems[0].starts_with("bad: the data does not match"));
         // still shown, as stored
-        assert!(matches!(&img.entries[1].kind, EntryKind::File(d) if d == b"abd"));
+        assert!(matches!(&img.entries[1].kind, EntryKind::File(d) if **d == b"abd"));
     }
 }

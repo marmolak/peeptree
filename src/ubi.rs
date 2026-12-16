@@ -100,9 +100,21 @@ fn names(layout: &[u8]) -> BTreeMap<u32, String> {
     out
 }
 
+/// Memory the index of the blocks takes while volumes are assembled, per
+/// physical block, at most: a `BTreeMap` entry of 48 bytes (key and
+/// [`Leb`]) in nodes that may be only half full, and its place in a
+/// volume's list (16 bytes, in a `Vec` up to twice as large as needed).
+pub const INDEX_COST: u64 = 160;
+
 /// Read the image in `data`. `take(n)` is asked before each volume of `n`
-/// bytes is assembled and says whether it may be (memory limits).
-pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Result<Ubi, String> {
+/// bytes is assembled and says whether it may be (memory limits); the index
+/// of the blocks is paid for with it first, and given back with `give` when
+/// it is dropped.
+pub fn read(
+    data: &[u8],
+    mut take: impl FnMut(u64) -> Result<(), String>,
+    give: impl FnOnce(u64),
+) -> Result<Ubi, String> {
     if !header_ok(&data[..data.len().min(HDR_LEN)], EC_MAGIC) {
         return Err("no valid UBI erase counter header at the start".into());
     }
@@ -115,6 +127,31 @@ pub fn read(data: &[u8], mut take: impl FnMut(u64) -> Result<(), String>) -> Res
             "header offsets {vid_offset}/{data_offset} do not fit a {peb}-byte block"
         ));
     }
+    let blocks = data.len() / peb;
+    let index = blocks as u64 * INDEX_COST;
+    if let Err(why) = take(index) {
+        return Ok(Ubi {
+            peb_size: peb,
+            volumes: Vec::new(),
+            skipped: 0,
+            omitted: vec![format!(
+                "none read: {why} (the index of the {blocks} erase blocks)"
+            )],
+        });
+    }
+    let ubi = assemble(data, peb, vid_offset, data_offset, take);
+    give(index);
+    ubi
+}
+
+/// The volumes of `data`, once the index is paid for.
+fn assemble(
+    data: &[u8],
+    peb: usize,
+    vid_offset: usize,
+    data_offset: usize,
+    mut take: impl FnMut(u64) -> Result<(), String>,
+) -> Result<Ubi, String> {
     let leb_size = peb - data_offset;
 
     // (volume, lnum) -> newest copy
@@ -272,7 +309,7 @@ pub mod tests {
         img.extend(block(1, 0, 3, true, &vec![b'A'; usable]));
         img.extend(block(1, 1, 9, true, &vec![b'C'; usable]));
         img.extend(vec![0xFFu8; PEB]); // erased, no headers at all
-        let ubi = read(&img, |_| Ok(())).unwrap();
+        let ubi = read(&img, |_| Ok(()), |_| {}).unwrap();
         assert_eq!(ubi.peb_size, PEB);
         assert_eq!(ubi.skipped, 1);
         let k = &ubi.volumes[0];
@@ -286,20 +323,72 @@ pub mod tests {
     }
 
     #[test]
+    fn the_index_is_paid_for_first_and_given_back() {
+        let mut img = block(0, 0, 1, false, b"ok");
+        img.extend(block(0, 1, 2, false, b"!"));
+        let index = 2 * INDEX_COST;
+        let asked = std::cell::RefCell::new(Vec::new());
+        let given = std::cell::Cell::new(0);
+        let ubi = read(
+            &img,
+            |n| {
+                asked.borrow_mut().push(n);
+                Ok(())
+            },
+            |n| given.set(given.get() + n),
+        )
+        .unwrap();
+        assert_eq!(ubi.volumes[0].data, b"ok!");
+        assert_eq!(*asked.borrow(), [index, 3]);
+        assert_eq!(given.get(), index);
+        // no room for the index: nothing is read, and it is a limit
+        let ubi = read(
+            &img,
+            |n| {
+                if n == index {
+                    Err("no room".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| panic!("nothing was paid"),
+        )
+        .unwrap();
+        assert!(ubi.volumes.is_empty());
+        assert_eq!(
+            ubi.omitted,
+            ["none read: no room (the index of the 2 erase blocks)"]
+        );
+    }
+
+    #[test]
     fn bad_crc_and_limits() {
         let mut b = block(0, 0, 1, false, b"x");
         b[VID + 8] ^= 1; // volume id changed after the CRC was made
         let mut img = b;
         img.extend(block(0, 0, 1, false, b"ok"));
-        let ubi = read(&img, |_| Ok(())).unwrap();
+        let ubi = read(&img, |_| Ok(()), |_| {}).unwrap();
         assert_eq!(ubi.skipped, 1);
         assert_eq!(ubi.volumes[0].data, b"ok");
-        let ubi = read(&img, |_| Err("too big".into())).unwrap();
+        let ubi = read(
+            &img,
+            // the index (two blocks) fits, the volume does not
+            |n| {
+                if n != 2 * INDEX_COST {
+                    Err("too big".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
         assert!(ubi.volumes.is_empty());
         assert!(ubi.omitted[0].contains("too big"));
         assert!(read(
             b"not ubi at all, not even close.....................................",
-            |_| Ok(())
+            |_| Ok(()),
+            |_| {}
         )
         .is_err());
     }

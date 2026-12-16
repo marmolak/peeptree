@@ -16,7 +16,7 @@ checked against it (see Tests).
 | field (offset) | rule |
 |---|---|
 | magic (0) | `0xd00dfeed`, else not a device tree |
-| totalsize (4) | at least the header's size; only this much is read (less if the data ends first) |
+| totalsize (4) | at least the header's size, and no more than the data: a tree cut short is refused, also when only free space after its blocks is missing; only this much is read |
 | version (20) | at least 16 (before 16, node names were whole paths); the header is 36 bytes, 40 from version 17 (`size_dt_struct`) |
 | last_comp_version (24) | at most `version`, and at most 17: a later version is read as version 17 only when it says it is readable as one (`last_comp_version` 17 or less) |
 | off_mem_rsvmap (16) | a multiple of 8 |
@@ -128,6 +128,10 @@ replaced.
   non-ASCII; `a_fit_not_read_for_a_limit_is_reported` (in
   `src/hostile.rs`) that a FIT stopped by the memory limit is reported,
   never dropped.
+- `a_tree_cut_short_is_refused`: a tree whose blocks are whole but whose
+  free space at the end is cut off. (binwalk drops any find that runs past
+  the end of the data, so such a tree never reaches peeptree from
+  `--unpack`; it is seen as bytes not identified.)
 - `images_whose_data_cannot_be_found_are_errors` has a case for each
   reason an image is not shown; `fit_images_not_found_are_errors_in_a_note`
   (in `src/hostile.rs`) checks the note and the error report.
