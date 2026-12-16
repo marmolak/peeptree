@@ -43,9 +43,10 @@
         {
           inherit pkgs;
 
-          # Rust with the standard library for every release target.
-          rust = profile: pkgs.rust-bin.stable.latest.${profile}.override {
-            targets = builtins.attrNames targets;
+          # Rust with the standard library for the given targets only: a
+          # build gets its own target's, the dev shell every release target's.
+          rust = profile: targets: pkgs.rust-bin.stable.latest.${profile}.override {
+            inherit targets;
           };
 
           # zig is the linker for every target, so no macOS SDK and no musl
@@ -89,7 +90,7 @@
               cargoDeps = pkgs.rustPlatform.importCargoLock { lockFile = ./Cargo.lock; };
 
               nativeBuildInputs = [
-                (t.rust "minimal")
+                (t.rust "minimal" [ target ])
                 t.zig
                 t.cargo-zigbuild
                 pkgs.rustPlatform.cargoSetupHook
@@ -169,7 +170,7 @@
         in {
           default = t.pkgs.mkShell {
             # dtc: the device tree tests check peeptree's text against it
-            packages = [ (t.rust "default") t.zig t.cargo-zigbuild t.pkgs.dtc ];
+            packages = [ (t.rust "default" (builtins.attrNames targets)) t.zig t.cargo-zigbuild t.pkgs.dtc ];
             MACOSX_DEPLOYMENT_TARGET = macosDeploymentTarget;
             PEEPTREE_REQUIRE_DTC = "1";
           };
