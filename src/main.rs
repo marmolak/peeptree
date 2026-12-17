@@ -800,6 +800,16 @@ enum SwitchState {
     },
 }
 
+/// `v` in order, `n` at a time, each part its own allocation of at most `n`:
+/// what waits in the writer's queue is the part, not a copy of the rest.
+fn chunks<T>(v: Vec<T>, n: usize) -> impl Iterator<Item = Vec<T>> {
+    let mut it = v.into_iter();
+    std::iter::from_fn(move || {
+        let part: Vec<T> = it.by_ref().take(n).collect();
+        (!part.is_empty()).then_some(part)
+    })
+}
+
 /// Takes the scan's batches: keeps them in memory until there are more than
 /// `threshold` files, then moves them to the SQLite store and sends the rest
 /// there. Names, the manifest and the view do not depend on which it was.
@@ -861,11 +871,8 @@ impl<'a> Switch<'a> {
                             );
                         }
                         let (tx, writer) = store::writer(db, self.add_ext);
-                        let mut held = std::mem::take(files);
-                        while !held.is_empty() {
-                            let rest = held.split_off(held.len().min(4096));
-                            let _ = tx.send(held);
-                            held = rest;
+                        for chunk in chunks(std::mem::take(files), 4096) {
+                            let _ = tx.send(chunk);
                         }
                         *st = SwitchState::Sqlite {
                             tx,
@@ -1032,6 +1039,16 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn chunks_are_small_and_in_order() {
+        let parts: Vec<Vec<u32>> = chunks((0..10_000).collect(), 4096).collect();
+        assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [4096, 4096, 1808]);
+        // each part holds only itself, not the rest of the batch
+        assert!(parts.iter().all(|p| p.capacity() <= 4096));
+        assert!(parts.concat().into_iter().eq(0..10_000));
+        assert_eq!(chunks(Vec::<u32>::new(), 4096).count(), 0);
+    }
 
     #[test]
     fn outputs_get_their_name_only_when_complete() {
