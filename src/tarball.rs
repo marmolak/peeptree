@@ -70,7 +70,16 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
                     Ok(()) => {
                         let mut d = Vec::with_capacity(size as usize);
                         match e.read_to_end(&mut d) {
-                            Ok(_) => EntryKind::File(Arc::new(d)),
+                            Ok(n) => {
+                                if n as u64 != size {
+                                    b.problems.push(format!(
+                                        "{}: cut short, the archive ends after {n} of its \
+                                         {size} bytes (shown as far as it goes)",
+                                        String::from_utf8_lossy(&raw_path)
+                                    ));
+                                }
+                                EntryKind::File(Arc::new(d))
+                            }
                             Err(err) => EntryKind::Omitted(format!("cannot be read: {err}")),
                         }
                     }
@@ -206,6 +215,27 @@ pub mod tests {
         for e in &img.entries[1..] {
             assert!(matches!(&e.kind, EntryKind::OverLimit(w) if w == "over the limit"));
         }
+    }
+
+    #[test]
+    fn a_file_cut_short_is_shown_as_far_as_it_goes_and_reported() {
+        let archive = linked();
+        // "big" starts at block 3 (small's header and data, big's header)
+        let cut = &archive[..3 * 512 + 600];
+        let img = read(cut, |_| Ok(())).unwrap();
+        let big = img.entries.iter().find(|e| e.path == b"big").unwrap();
+        assert!(matches!(&big.kind, EntryKind::File(d) if d.len() == 600));
+        assert_eq!(
+            img.problems,
+            [
+                "big: cut short, the archive ends after 600 of its 1000 bytes \
+                 (shown as far as it goes)",
+                // and the tar reader finds no next entry
+                "archive damaged: unexpected EOF during skip; the rest is not read"
+            ]
+        );
+        // whole, nothing to report
+        assert!(read(&archive, |_| Ok(())).unwrap().problems.is_empty());
     }
 
     #[test]
