@@ -173,19 +173,9 @@ impl<T: FnMut(u64) -> Result<(), String>> Builder<T> {
         (self.take)(n)
     }
 
-    /// Pay for `n` bytes the parser holds for the next entry (its metadata,
-    /// stored at `raw`); false: the budget ran out, read no further.
-    pub fn hold(&mut self, n: u64, raw: &[u8]) -> bool {
-        if let Err(why) = (self.take)(n) {
-            self.stopped = Some(format!(
-                "{why}: reading stopped at entry {} ({}), whose metadata takes {n} bytes; the \
-                 entries after it are not shown",
-                self.entries.len() + 1,
-                String::from_utf8_lossy(&raw[..raw.len().min(256)])
-            ));
-            return false;
-        }
-        true
+    /// Stop reading, for `why` (a limit), unless it has stopped already.
+    pub fn stop(&mut self, why: String) {
+        self.stopped.get_or_insert(why);
     }
 
     /// Whether the budget ran out: the parser should read no further.

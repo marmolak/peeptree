@@ -15,6 +15,17 @@ const FREE_METADATA: u64 = 64 << 10;
 /// long even once cleaned of `./` and `//` (which may shorten them).
 const RAW_PATH_MAX: usize = 4 * MAX_PATH_LEN;
 
+/// Memory held, released when this goes.
+struct Released<'a>(u64, &'a dyn Fn(u64));
+
+impl Drop for Released<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            (self.1)(self.0);
+        }
+    }
+}
+
 /// What an entry's pax records hold, as far as they could be read.
 #[derive(Default)]
 struct Pax {
@@ -58,10 +69,117 @@ impl Pax {
     }
 }
 
+/// Metadata records (pax, GNU long names) larger than [`FREE_METADATA`],
+/// in order: the offset of their header and their size. Found by walking
+/// the headers as the tar reader will, in place, so that they are paid for
+/// before the reader reads them into memory. Where the walk loses its way
+/// (a header that does not check out), it ends: what follows is paid for
+/// once read.
+fn big_metadata(data: &[u8]) -> Vec<(usize, u64)> {
+    let mut big = Vec::new();
+    let mut off = 0usize;
+    // the size a pax record gives the next entry
+    let mut pax_size = None;
+    let mut walk = || -> Option<()> {
+        loop {
+            let block = data.get(off..off.checked_add(512)?)?;
+            if block.iter().all(|&b| b == 0) {
+                return None;
+            }
+            let h = tar::Header::from_byte_slice(block);
+            if !checksum_ok(block, h.cksum().ok()?) {
+                return None;
+            }
+            let kind = h.entry_type();
+            let meta = kind.is_pax_local_extensions()
+                || kind.is_pax_global_extensions()
+                || kind.is_gnu_longname()
+                || kind.is_gnu_longlink();
+            let mut size = h.entry_size().ok()?;
+            if !meta {
+                size = pax_size.take().unwrap_or(size);
+            }
+            if meta && size > FREE_METADATA {
+                big.push((off, size));
+            }
+            let start = off + 512;
+            if kind.is_pax_local_extensions() {
+                let body = data.get(start..start.checked_add(size as usize)?)?;
+                pax_size = pax_value(body, b"size");
+            }
+            let mut blocks = 1;
+            if kind.is_gnu_sparse() && h.as_gnu().is_some_and(|g| g.is_extended()) {
+                // extended sparse headers follow
+                loop {
+                    let ext = data.get(off + blocks * 512..off + (blocks + 1) * 512)?;
+                    blocks += 1;
+                    if ext[504] == 0 {
+                        break;
+                    }
+                }
+            }
+            off = (off + blocks * 512).checked_add(size.checked_add(511)? as usize & !511)?;
+        }
+    };
+    walk();
+    big
+}
+
+/// As the tar reader checks a header: the sum of its bytes, the checksum
+/// field counted as spaces, unsigned or (old tars) signed.
+fn checksum_ok(block: &[u8], stored: u32) -> bool {
+    let rest = || block[..148].iter().chain(&block[156..]);
+    let unsigned = rest().map(|&b| b as u32).sum::<u32>() + 8 * 32;
+    let signed = rest().map(|&b| b as i8 as i64).sum::<i64>() + 8 * 32;
+    unsigned == stored || signed == stored as i64
+}
+
+/// The number pax records give `key`, as the tar reader takes it: from the
+/// records before the first it cannot read.
+fn pax_value(records: &[u8], key: &[u8]) -> Option<u64> {
+    for x in tar::PaxExtensions::new(records) {
+        let x = x.ok()?;
+        if x.key_bytes() == key {
+            return x.value().ok()?.parse().ok();
+        }
+    }
+    None
+}
+
 /// Read the archive in `data`. `take(n)` is asked before each file of `n`
-/// bytes is kept and says whether it may be (memory limits).
-pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<Image, String> {
-    let mut archive = tar::Archive::new(Cursor::new(data));
+/// bytes is kept and says whether it may be (memory limits). Memory the
+/// tar reader holds only while it reads (large metadata) is asked of
+/// `hold` and handed back with `release`.
+pub fn read(
+    data: &[u8],
+    take: impl FnMut(u64) -> Result<(), String>,
+    hold: &dyn Fn(u64) -> Result<(), String>,
+    release: &dyn Fn(u64),
+) -> Result<Image, String> {
+    // Large metadata, paid for before the reader holds it: as much as the
+    // largest, for the whole archive; when that is refused, the archive is
+    // read only up to it.
+    let mut paid = 0;
+    let mut end = data.len();
+    let mut cut = None;
+    for (off, size) in big_metadata(data) {
+        if size <= paid {
+            continue;
+        }
+        match hold(size - paid) {
+            Ok(()) => paid = size,
+            Err(why) => {
+                end = off;
+                cut = Some(format!(
+                    "{why}: reading stopped at byte {off}, before metadata (long names or pax \
+                     records) of {size} bytes; the entries after it are not shown"
+                ));
+                break;
+            }
+        }
+    }
+    let _paid = Released(paid, release);
+    let mut archive = tar::Archive::new(Cursor::new(&data[..end]));
     let iter = archive.entries().map_err(|e| e.to_string())?;
     let mut b = Builder::new(take);
     // cleaned path -> index, for hard links
@@ -85,10 +203,23 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
         let pax = Pax::of(&mut e);
         let path = e.path_bytes();
         let link_len = e.link_name_bytes().map_or(0, |l| l.len());
+        // (should the walk above have lost its way: paid for now, while
+        // the reader holds it)
         let held = pax.bytes + path.len() as u64 + link_len as u64;
-        if held > FREE_METADATA && !b.hold(held, &path) {
-            break;
-        }
+        let _held = if held > FREE_METADATA.max(paid) {
+            if let Err(why) = hold(held) {
+                b.stop(format!(
+                    "{why}: reading stopped at entry {} ({}), whose metadata takes {held} bytes; \
+                     the entries after it are not shown",
+                    b.entries.len() + 1,
+                    String::from_utf8_lossy(&path[..path.len().min(256)])
+                ));
+                break;
+            }
+            Released(held, release)
+        } else {
+            Released(0, release)
+        };
         let (raw_path, too_long) = if path.len() > RAW_PATH_MAX {
             (path[..MAX_PATH_LEN].to_vec(), Some(path.len()))
         } else {
@@ -214,6 +345,9 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
             }
         }
     }
+    if let Some(why) = cut {
+        b.stop(why);
+    }
     if b.entries.is_empty() && !b.has_problems() && !b.stopped() {
         return Err("no entries".into());
     }
@@ -223,6 +357,11 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    /// Read with what the tar reader holds not counted.
+    pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<Image, String> {
+        super::read(data, take, &|_| Ok(()), &|_| {})
+    }
 
     pub fn sample() -> Vec<u8> {
         let mut b = tar::Builder::new(Vec::new());
@@ -462,45 +601,85 @@ pub mod tests {
         assert_eq!(img.entries[1].path, b"after");
     }
 
-    #[test]
-    fn huge_metadata_is_paid_for() {
-        let comment = vec![b'c'; 200_000];
-        let archive = with_metadata("first", &[("comment", &comment)]);
-        let asked = std::cell::RefCell::new(Vec::new());
-        let budget = |n| {
-            asked.borrow_mut().push(n);
-            if n > 100_000 {
-                Err("over --unpack-mem-mib".to_string())
-            } else {
-                Ok(())
-            }
+    /// Files named `items`, each after its pax `records` if any, then
+    /// "after".
+    fn archive(items: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut add = |path: &str, kind: EntryType, data: &[u8]| {
+            let mut h = tar::Header::new_ustar();
+            h.set_entry_type(kind);
+            h.set_mode(0o644);
+            h.set_uid(0);
+            h.set_gid(0);
+            h.set_size(data.len() as u64);
+            b.append_data(&mut h, path, data).unwrap();
         };
-        let img = read(&archive, budget).unwrap();
-        // the pax records are paid for before the entry: refused, so the
-        // reading stops there
-        assert!(img.entries.is_empty());
-        let stopped = img.stopped.unwrap();
-        assert!(
-            stopped.starts_with(
-                "over --unpack-mem-mib: reading stopped at entry 1 (first), whose metadata takes"
-            ),
-            "{stopped}"
-        );
-        assert_eq!(asked.borrow().len(), 1);
-        assert!(asked.borrow()[0] > 200_000);
-        // small metadata is not paid for
+        for (path, records) in items {
+            if !records.is_empty() {
+                add("PaxHeader", EntryType::XHeader, records);
+            }
+            add(path, EntryType::Regular, b"x");
+        }
+        add("after", EntryType::Regular, b"x");
+        b.into_inner().unwrap()
+    }
+
+    /// Read with a budget for what the tar reader holds: `room` bytes at a
+    /// time. The holds asked for, and what is held at the end.
+    fn read_holding(data: &[u8], room: u64) -> (Image, Vec<u64>, u64) {
+        let held = std::cell::Cell::new(0);
         let asked = std::cell::RefCell::new(Vec::new());
-        let img = read(&with_metadata("first", &[("comment", b"hi")]), |n| {
-            asked.borrow_mut().push(n);
-            Ok(())
-        })
+        let img = super::read(
+            data,
+            |_| Ok(()),
+            &|n| {
+                asked.borrow_mut().push(n);
+                if held.get() + n > room {
+                    return Err("over --unpack-mem-mib".into());
+                }
+                held.set(held.get() + n);
+                Ok(())
+            },
+            &|n| held.set(held.get() - n),
+        )
         .unwrap();
-        assert_eq!(img.entries.len(), 2);
-        assert!(
-            asked.borrow().iter().all(|&n| n < 1000),
-            "{:?}",
-            asked.borrow()
+        (img, asked.into_inner(), held.get())
+    }
+
+    #[test]
+    fn huge_metadata_is_paid_for_before_it_is_read() {
+        let big = records(&[("comment", &vec![b'c'; 200_000])]);
+        let data = archive(&[("first", Vec::new()), ("second", big.clone())]);
+        let (img, asked, held) = read_holding(&data, 100_000);
+        // refused: the reader never gets to it, and stops before it
+        assert_eq!(img.entries.len(), 1);
+        assert_eq!(img.entries[0].path, b"first");
+        assert_eq!(
+            img.stopped.as_deref(),
+            Some(&*format!(
+                "over --unpack-mem-mib: reading stopped at byte 1024, before metadata (long \
+                 names or pax records) of {} bytes; the entries after it are not shown",
+                big.len()
+            ))
         );
+        assert_eq!((asked, held), (vec![big.len() as u64], 0));
+        // small metadata is not paid for
+        let small = archive(&[("first", records(&[("comment", b"hi")]))]);
+        let (img, asked, _) = read_holding(&small, 0);
+        assert_eq!(img.entries.len(), 2);
+        assert!(asked.is_empty(), "{asked:?}");
+    }
+
+    #[test]
+    fn metadata_is_paid_for_once_and_given_back() {
+        // three entries with 100 KB of pax records each, room for one: the
+        // largest is paid for once, for the whole archive, then given back
+        let big = || records(&[("comment", &vec![b'c'; 100_000])]);
+        let data = archive(&[("a", big()), ("b", big()), ("c", big())]);
+        let (img, asked, held) = read_holding(&data, 150_000);
+        assert_eq!(img.entries.len(), 4);
+        assert!(img.stopped.is_none());
+        assert_eq!((asked, held), (vec![big().len() as u64], 0));
     }
 
     #[test]

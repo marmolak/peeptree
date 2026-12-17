@@ -127,7 +127,7 @@ fn cpio() {
 #[test]
 fn tar() {
     survives("tar", &tarball::tests::sample(), 3000, |d| {
-        let _ = tarball::read(d, free);
+        let _ = tarball::read(d, free, &free, &|_| {});
     });
 }
 

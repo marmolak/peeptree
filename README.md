@@ -252,7 +252,9 @@ ax53.bin.unpacked/
   links to a target longer than 4096 bytes (these count as limits), nor
   symbolic links with no target (an error: no such link can be made). The
   tar reader holds an entry's long names and pax records whole: past
-  64 KiB they are paid for from `--unpack-mem-mib`. Pax records it cannot
+  64 KiB they are paid for from `--unpack-mem-mib` before it reads them (as
+  much as the largest, given back after the archive; when that is refused,
+  the archive is read only up to them). Pax records it cannot
   read are skipped by it, and global pax headers are not applied: both are
   reported, as an entry may then not be shown as the archive meant. A damaged or cut-off
   archive shows what was read before the damage. The checksums of the cpio

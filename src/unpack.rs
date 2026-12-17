@@ -722,7 +722,14 @@ fn part_tree(
     let image = match part.name.as_str() {
         "squashfs" => Some(squashfs::read(input, take)),
         "cpio" => Some(cpio::read(input, take).map_err(Failure::from)),
-        "tarball" => Some(tarball::read(input, take).map_err(Failure::from)),
+        "tarball" => {
+            // what the tar reader holds only while it reads: given back
+            let scratch = budget.scratch();
+            Some(
+                tarball::read(input, take, &|n| scratch.take(n), &|n| scratch.give(n))
+                    .map_err(Failure::from),
+            )
+        }
         _ => None,
     };
     let ubi = (part.name == "ubi" && !too_deep).then(|| {
