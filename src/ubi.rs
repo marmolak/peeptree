@@ -159,8 +159,11 @@ pub fn read(
             )],
         });
     }
+    // given back when the index is dropped, also should reading it panic
+    // (a panic while unpacking is caught and the run goes on)
+    let paid = Paid(index, Some(give));
     let mut ubi = assemble(data, peb, vid_offset, data_offset, take);
-    give(index);
+    drop(paid);
     // a block cut short by the end of the data: its volume lacks it
     let rest = &data[blocks * peb..];
     if header_ok(&rest[..rest.len().min(HDR_LEN)], EC_MAGIC) {
@@ -175,6 +178,17 @@ pub fn read(
         }
     }
     ubi
+}
+
+/// Memory paid for, given back when this is dropped.
+struct Paid<F: FnOnce(u64)>(u64, Option<F>);
+
+impl<F: FnOnce(u64)> Drop for Paid<F> {
+    fn drop(&mut self) {
+        if let Some(give) = self.1.take() {
+            give(self.0);
+        }
+    }
 }
 
 /// The volumes of `data`, once the index is paid for.
@@ -431,6 +445,25 @@ pub mod tests {
             ubi.omitted,
             ["none read: no room (the index of the 2 erase blocks)"]
         );
+    }
+
+    #[test]
+    fn the_index_is_given_back_when_reading_panics() {
+        let mut img = block(0, 0, 1, false, b"ok");
+        img.extend(block(0, 1, 2, false, b"!"));
+        let given = std::cell::Cell::new(0);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            read(
+                &img,
+                |n| match n {
+                    n if n == 2 * INDEX_COST => Ok(()),
+                    _ => panic!("a parser bug while the volumes are put together"),
+                },
+                |n| given.set(given.get() + n),
+            )
+        }));
+        assert!(r.is_err());
+        assert_eq!(given.get(), 2 * INDEX_COST);
     }
 
     #[test]
