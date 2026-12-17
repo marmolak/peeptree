@@ -43,6 +43,8 @@ pub struct Ubi {
     pub skipped: usize,
     /// Volumes not read because of a limit, with the reason.
     pub omitted: Vec<String>,
+    /// The last block, cut short by the end of the data and not read.
+    pub cut_short: Option<String>,
 }
 
 fn be32(b: &[u8], at: usize) -> u32 {
@@ -69,6 +71,23 @@ fn peb_size(data: &[u8], data_offset: usize) -> Option<usize> {
             // a single block: the image itself is one PEB
             PEB_SIZES.iter().copied().find(|&p| p == data.len())
         })
+}
+
+/// How far the UBI image at the start of `data` reaches: every block that
+/// begins with an erase counter header, erased ones too (binwalk measures
+/// by the written blocks only, and ends an image at the first erased one).
+/// A last block cut short by the end of the data is included, for
+/// [`read`] to report. None: no UBI image starts here.
+pub fn extent(data: &[u8]) -> Option<usize> {
+    if !header_ok(&data[..data.len().min(HDR_LEN)], EC_MAGIC) {
+        return None;
+    }
+    let peb = peb_size(data, be32(data, 20) as usize)?;
+    let mut end = 0;
+    while end < data.len() && header_ok(&data[end..data.len().min(end + HDR_LEN)], EC_MAGIC) {
+        end = data.len().min(end + peb);
+    }
+    Some(end)
 }
 
 struct Leb {
@@ -134,13 +153,27 @@ pub fn read(
             peb_size: peb,
             volumes: Vec::new(),
             skipped: 0,
+            cut_short: None,
             omitted: vec![format!(
                 "none read: {why} (the index of the {blocks} erase blocks)"
             )],
         });
     }
-    let ubi = assemble(data, peb, vid_offset, data_offset, take);
+    let mut ubi = assemble(data, peb, vid_offset, data_offset, take);
     give(index);
+    // a block cut short by the end of the data: its volume lacks it
+    let rest = &data[blocks * peb..];
+    if header_ok(&rest[..rest.len().min(HDR_LEN)], EC_MAGIC) {
+        let why = format!(
+            "the last erase block is cut short ({} of {peb} bytes) and not read: \
+             a volume may lack it",
+            rest.len()
+        );
+        match &mut ubi {
+            Ok(u) => u.cut_short = Some(why),
+            Err(e) => *e = format!("{e}; {why}"),
+        }
+    }
     ubi
 }
 
@@ -240,6 +273,7 @@ fn assemble(
         volumes,
         skipped,
         omitted,
+        cut_short: None,
     })
 }
 
@@ -277,6 +311,13 @@ pub mod tests {
         v[40..48].copy_from_slice(&sqnum.to_be_bytes());
         seal(v);
         b[DATA..DATA + payload.len()].copy_from_slice(payload);
+        b
+    }
+
+    /// An erased block in use by UBI: an erase counter header, no volume.
+    pub fn erased() -> Vec<u8> {
+        let mut b = block(0, 0, 0, false, b"");
+        b[VID..].fill(0xFF);
         b
     }
 
@@ -320,6 +361,37 @@ pub mod tests {
         assert_eq!(r.data.len(), 2 * usable);
         assert!(r.data[..usable].iter().all(|&b| b == b'A'));
         assert!(r.data[usable..].iter().all(|&b| b == b'C'));
+    }
+
+    #[test]
+    fn the_extent_covers_erased_blocks_and_a_cut_tail() {
+        let usable = PEB - DATA;
+        let mut img = block(0, 0, 1, true, &vec![b'A'; usable]);
+        img.extend(erased());
+        img.extend(erased());
+        img.extend(block(0, 1, 2, true, &vec![b'B'; usable]));
+        let whole = img.len();
+        img.extend(vec![0x55; PEB]); // what follows the image
+        assert_eq!(extent(&img), Some(whole));
+        assert_eq!(extent(&img[PEB / 2..]), None);
+        // the end of the data cuts the last block short: in the extent, and
+        // reported, not left out in silence
+        let mut cut = block(0, 0, 1, true, &vec![b'A'; usable]);
+        cut.extend(block(0, 1, 2, true, &vec![b'B'; usable]));
+        cut.extend(&block(0, 2, 3, true, &vec![b'C'; usable])[..PEB / 2]);
+        assert_eq!(extent(&cut), Some(cut.len()));
+        let ubi = read(&cut, |_| Ok(()), |_| {}).unwrap();
+        assert_eq!(ubi.volumes[0].lebs, 2);
+        assert_eq!(
+            ubi.cut_short.as_deref(),
+            Some(
+                "the last erase block is cut short (8192 of 16384 bytes) and not read: \
+                 a volume may lack it"
+            )
+        );
+        // what follows an image is not a block of it
+        let ubi = read(&img, |_| Ok(()), |_| {}).unwrap();
+        assert!(ubi.cut_short.is_none());
     }
 
     #[test]

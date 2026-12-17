@@ -258,8 +258,11 @@ ax53.bin.unpacked/
   logical blocks of each volume are put back in order (the newest copy of a
   block wins, blocks with a bad header CRC are skipped, blocks never written
   read as 0xFF) and the result is scanned like decompressed data, so a
-  SquashFS root file system in a volume is opened too. UBIFS, a file system
-  on top of UBI, is not read; nor is JFFS2.
+  SquashFS root file system in a volume is opened too. The image reaches
+  as far as its blocks have UBI headers, erased (free) blocks included,
+  which binwalk alone would take for the end of the image; a last block
+  cut short by the end of the data is reported as an error. UBIFS, a file
+  system on top of UBI, is not read; nor is JFFS2.
 - U-Boot FIT images (a device tree holding the kernel, device trees and
   ramdisks, common in ARM firmware) show each of their images as a part
   named after its node, `kernel@1.lzma` or `fdt@board.dtb`, with its type,

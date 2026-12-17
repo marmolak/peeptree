@@ -158,6 +158,7 @@ fn ubi() {
     img.extend(block(1, 1, 3, true, &vec![b'B'; PEB - DATA]));
     img.extend(block(1, 0, 4, true, &vec![b'A'; PEB - DATA]));
     survives("ubi", &img, 2000, |d| {
+        let _ = ubi::extent(d);
         let _ = ubi::read(
             d,
             |n| {

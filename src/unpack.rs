@@ -233,6 +233,27 @@ pub fn parts(
         })
         .collect();
     parts.sort_by_key(|p| p.offset);
+    // binwalk ends a UBI image at its first erased block and finds the rest
+    // as another image: one image, as far as it has erase counter headers,
+    // read once.
+    let mut ubi_end = 0;
+    parts.retain_mut(|p| {
+        if p.name != "ubi" {
+            return true;
+        }
+        if p.offset < ubi_end {
+            return false;
+        }
+        if let Some(n) = ubi::extent(&data[p.offset as usize..total as usize]) {
+            if n as u64 > p.len {
+                p.len = n as u64;
+                p.description
+                    .push_str(&format!("; {n} bytes with its erased blocks"));
+            }
+        }
+        ubi_end = p.offset + p.len;
+        true
+    });
     // A FIT's images may lie after its device tree, which is all binwalk
     // measures: the part covers them too. They are read once, here.
     for p in parts.iter_mut().filter(|p| p.name == "dtb") {
@@ -386,6 +407,7 @@ pub struct PartTree {
 pub struct UbiTree {
     pub peb_size: usize,
     pub skipped: usize,
+    pub cut_short: Option<String>,
     pub omitted: Vec<String>,
     pub volumes: Vec<(ubi::Volume, Vec<PartTree>)>,
 }
@@ -673,6 +695,7 @@ fn part_tree(
         ubi::read(input, take, |n| budget.give(n)).map(|u| UbiTree {
             peb_size: u.peb_size,
             skipped: u.skipped,
+            cut_short: u.cut_short,
             omitted: u.omitted,
             volumes: u
                 .volumes
@@ -966,8 +989,14 @@ fn attach_ubi(tree: &mut Tree, dir: usize, slice: usize, u: UbiTree, stats: &mut
             u.peb_size >> 10,
             u.skipped
         ));
+        if let Some(why) = &u.cut_short {
+            description.push_str(&format!("; {why}"));
+        }
     }
     let sub = add_dir(tree, dir, slice);
+    if let Some(why) = u.cut_short {
+        problem(tree, stats, slice, None, false, why);
+    }
     for (v, inner) in u.volumes {
         stats.ubi_volumes += 1;
         let safe: String = v
@@ -1467,6 +1496,37 @@ mod tests {
         // the same gzip alone is the whole file, still shown: it can be
         // decompressed
         assert_eq!(parts(&bw, gz, &mut |_| Ok(()), &mut |_| {}).parts.len(), 1);
+    }
+
+    #[test]
+    fn a_ubi_image_with_erased_blocks_inside_is_one_image() {
+        use crate::ubi::tests::{block, erased, DATA, PEB};
+        let usable = PEB - DATA;
+        let mut data = Vec::new();
+        for (lnum, fill) in [(0, b'A'), (1, b'B')] {
+            data.extend(block(0, lnum, lnum as u64 + 1, true, &vec![fill; usable]));
+        }
+        // free blocks, erased: binwalk ends the image here
+        data.extend(erased());
+        data.extend(erased());
+        for (lnum, fill) in [(2, b'C'), (3, b'D')] {
+            data.extend(block(0, lnum, lnum as u64 + 1, true, &vec![fill; usable]));
+        }
+        let image = data.len() as u64;
+        data.extend((0..65536u32).map(|i| (i * 7 % 251) as u8));
+        let bw = binwalk::Binwalk::new();
+        let found = parts(&bw, &data, &mut |_| Ok(()), &mut |_| {}).parts;
+        let ubi: Vec<_> = found.iter().filter(|p| p.name == "ubi").collect();
+        assert_eq!(
+            ubi.iter().map(|p| (p.offset, p.len)).collect::<Vec<_>>(),
+            [(0, image)]
+        );
+        // read whole: no block of the volume taken for never written
+        let v = &ubi::read(&data[..image as usize], |_| Ok(()), |_| {})
+            .unwrap()
+            .volumes[0];
+        assert_eq!((v.lebs, v.missing), (4, 0));
+        assert_eq!(v.data[3 * usable], b'D');
     }
 }
 
