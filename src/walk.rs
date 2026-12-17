@@ -146,9 +146,21 @@ struct Ctx<'a> {
     other_fs: AtomicU64,
     filtered: AtomicU64,
     content_only: AtomicU64,
+    /// Tests: the listing tells no types.
+    #[cfg(test)]
+    blind_listing: bool,
 }
 
 impl Ctx<'_> {
+    /// The type the directory listing gives an entry.
+    fn listed_type(&self, ent: &fs::DirEntry) -> io::Result<fs::FileType> {
+        #[cfg(test)]
+        if self.blind_listing {
+            return Err(io::Error::other("the listing cannot tell (test)"));
+        }
+        ent.file_type()
+    }
+
     fn err(&self, path: &Path, message: String) {
         crate::lock(&self.errors).push(ScanError {
             path: path.to_path_buf(),
@@ -226,6 +238,8 @@ pub(crate) fn walk_batched(
         other_fs: AtomicU64::new(0),
         filtered: AtomicU64::new(0),
         content_only: AtomicU64::new(0),
+        #[cfg(test)]
+        blind_listing: tests::BLIND_LISTING.with(|b| b.get()),
     };
     rayon::scope(|s| walk_dir(s, &ctx, root.to_path_buf(), root_meta.dev()));
 
@@ -280,10 +294,16 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
                 continue;
             }
         };
-        // Matching by name only: a filtered-out file is not even stat'ed.
-        if let (Some(filter), MatchMode::Name) = (ctx.filter, ctx.mode) {
-            let is_file = ent.file_type().map(|t| t.is_file()).unwrap_or(false);
-            if is_file && !filter.matches(ent.file_name().as_bytes()) {
+        // Matching by name only: a filtered-out file is not even stat'ed,
+        // when the listing says it is a regular file; otherwise once its
+        // metadata does (below).
+        let by_name = match (ctx.filter, ctx.mode) {
+            (Some(filter), MatchMode::Name) => Some(filter),
+            _ => None,
+        };
+        let listed_file = matches!(ctx.listed_type(&ent), Ok(t) if t.is_file());
+        if let (Some(filter), true) = (by_name, listed_file) {
+            if !filter.matches(ent.file_name().as_bytes()) {
                 ctx.filtered.fetch_add(1, Relaxed);
                 continue;
             }
@@ -327,6 +347,13 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
                 walk_dir(s, ctx, path, dev);
             }
         } else if ft.is_file() {
+            // the listing could not tell (or told otherwise): by name now
+            if let (Some(filter), false) = (by_name, listed_file) {
+                if !filter.matches(ent.file_name().as_bytes()) {
+                    ctx.filtered.fetch_add(1, Relaxed);
+                    continue;
+                }
+            }
             // A file bind-mounted from elsewhere has a different device.
             if other_dev {
                 if let Err(e) = ctx.guard.check(&path) {
@@ -418,6 +445,40 @@ fn select_by_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// Scans started on this thread get no types from the listing.
+        pub static BLIND_LISTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn the_name_filter_holds_when_the_listing_tells_no_type() {
+        let dir = tree("blind", 3);
+        fs::write(dir.join("photo.jpg"), b"").unwrap();
+        let filter = ExtFilter::new(&[], &["jpg".to_string()]).unwrap();
+        let guard = AtimeGuard::new(true);
+        for blind in [false, true] {
+            BLIND_LISTING.with(|b| b.set(blind));
+            let res = walk_batched(
+                &dir,
+                false,
+                Some(&filter),
+                MatchMode::Name,
+                false,
+                &guard,
+                None,
+                Log::default(),
+                LIMITS,
+            )
+            .unwrap();
+            let names: Vec<_> = res.files.iter().map(|f| f.rel.clone()).collect();
+            assert_eq!(names, [PathBuf::from("photo.jpg")], "blind: {blind}");
+            // f000..f002 and sub/g
+            assert_eq!(res.stats.filtered, 4, "blind: {blind}");
+        }
+        BLIND_LISTING.with(|b| b.set(false));
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn tree(name: &str, files: usize) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("peeptree-walk-{name}-{}", std::process::id()));
