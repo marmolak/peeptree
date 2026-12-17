@@ -1108,8 +1108,10 @@ mod tests {
             &guard,
             Some(&sink),
             errlog::Log::default(),
-            3,
-            walk::BATCH_BYTES,
+            walk::Limits {
+                batch: 3,
+                ..walk::LIMITS
+            },
         )
         .unwrap();
         pushes.into_inner()

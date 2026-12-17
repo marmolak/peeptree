@@ -20,6 +20,33 @@ pub const BATCH: usize = 4096;
 /// store queues a few batches.
 pub const BATCH_BYTES: usize = 1 << 20;
 
+/// Directories waiting to be read, at most (about 230 bytes each). Past
+/// this a directory is read where it is found, by the thread that found it,
+/// so a tree of millions of directories (empty ones too) does not pile up
+/// work, whatever the number of threads.
+pub const WAITING_DIRS: usize = 1 << 16;
+
+/// Directories read where they are found, one inside the other, at most:
+/// each holds a directory open. Deeper, they wait like the others, even
+/// past [`WAITING_DIRS`].
+const INLINE_DEPTH: usize = 64;
+
+/// How a scan holds what it finds and has yet to do.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    /// Files and bytes a directory hands on at a time.
+    pub batch: usize,
+    pub batch_bytes: usize,
+    /// Directories waiting to be read.
+    pub waiting_dirs: usize,
+}
+
+pub(crate) const LIMITS: Limits = Limits {
+    batch: BATCH,
+    batch_bytes: BATCH_BYTES,
+    waiting_dirs: WAITING_DIRS,
+};
+
 /// The memory a found file holds.
 fn cost(f: &Found) -> usize {
     std::mem::size_of::<Found>() + f.path.as_os_str().len() + f.rel.as_os_str().len()
@@ -52,6 +79,9 @@ pub struct Stats {
     pub filtered: u64,
     /// Files selected by content although their name does not match.
     pub content_only: u64,
+    /// The most directories that waited to be read at once.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub waiting_peak: u64,
 }
 
 /// Something that could not be scanned: the path, and what was lost and why.
@@ -99,8 +129,10 @@ struct Ctx<'a> {
     sink: Option<Sink<'a>>,
     /// The sink said stop: read nothing more.
     stop: AtomicBool,
-    batch: usize,
-    batch_bytes: usize,
+    limits: Limits,
+    /// Directories waiting to be read, and the most at once.
+    waiting: AtomicU64,
+    waiting_peak: AtomicU64,
     errors: Mutex<Log<ScanError>>,
     dirs: AtomicU64,
     symlinks: AtomicU64,
@@ -143,16 +175,7 @@ pub fn walk(
     errors: Log<ScanError>,
 ) -> io::Result<WalkResult> {
     walk_batched(
-        root,
-        one_fs,
-        filter,
-        mode,
-        add_ext,
-        guard,
-        sink,
-        errors,
-        BATCH,
-        BATCH_BYTES,
+        root, one_fs, filter, mode, add_ext, guard, sink, errors, LIMITS,
     )
 }
 
@@ -166,8 +189,7 @@ pub(crate) fn walk_batched(
     guard: &AtimeGuard,
     sink: Option<Sink>,
     errors: Log<ScanError>,
-    batch: usize,
-    batch_bytes: usize,
+    limits: Limits,
 ) -> io::Result<WalkResult> {
     let root_meta = fs::symlink_metadata(root)?;
     if !root_meta.is_dir() {
@@ -188,8 +210,9 @@ pub(crate) fn walk_batched(
         files: Mutex::new(Vec::new()),
         sink,
         stop: AtomicBool::new(false),
-        batch,
-        batch_bytes,
+        limits,
+        waiting: AtomicU64::new(0),
+        waiting_peak: AtomicU64::new(0),
         errors: Mutex::new(errors),
         dirs: AtomicU64::new(0),
         symlinks: AtomicU64::new(0),
@@ -198,7 +221,7 @@ pub(crate) fn walk_batched(
         filtered: AtomicU64::new(0),
         content_only: AtomicU64::new(0),
     };
-    rayon::scope(|s| walk_dir(s, &ctx, root.to_path_buf(), root_meta.dev()));
+    rayon::scope(|s| walk_dir(s, &ctx, root.to_path_buf(), root_meta.dev(), 0));
 
     Ok(WalkResult {
         files: ctx.files.into_inner().unwrap_or_else(|e| e.into_inner()),
@@ -210,12 +233,14 @@ pub(crate) fn walk_batched(
             other_fs: ctx.other_fs.into_inner(),
             filtered: ctx.filtered.into_inner(),
             content_only: ctx.content_only.into_inner(),
+            waiting_peak: ctx.waiting_peak.into_inner(),
         },
     })
 }
 
-/// `dir` has already passed the atime guard.
-fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u64) {
+/// `dir` has already passed the atime guard. `depth`: how many directories
+/// this thread is reading it inside of.
+fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u64, depth: usize) {
     if ctx.stop.load(Relaxed) {
         return;
     }
@@ -266,7 +291,23 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
                 continue;
             }
             let dev = meta.dev();
-            s.spawn(move |s| walk_dir(s, ctx, path, dev));
+            let waiting = ctx.waiting.load(Relaxed);
+            if waiting < ctx.limits.waiting_dirs as u64 || depth >= INLINE_DEPTH {
+                ctx.waiting_peak.fetch_max(waiting + 1, Relaxed);
+                ctx.waiting.fetch_add(1, Relaxed);
+                s.spawn(move |s| {
+                    ctx.waiting.fetch_sub(1, Relaxed);
+                    walk_dir(s, ctx, path, dev, 0)
+                });
+            } else {
+                // enough waiting: read it now, after handing on what this
+                // one has found so far (it would wait as long)
+                if !local.is_empty() {
+                    ctx.deliver(std::mem::take(&mut local));
+                    bytes = 0;
+                }
+                walk_dir(s, ctx, path, dev, depth + 1);
+            }
         } else if ft.is_file() {
             // A file bind-mounted from elsewhere has a different device.
             if other_dev {
@@ -304,7 +345,7 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
             };
             bytes += cost(&found);
             local.push(found);
-            if local.len() >= ctx.batch || bytes >= ctx.batch_bytes {
+            if local.len() >= ctx.limits.batch || bytes >= ctx.limits.batch_bytes {
                 ctx.deliver(std::mem::take(&mut local));
                 bytes = 0;
             }
@@ -386,8 +427,11 @@ mod tests {
             &guard,
             Some(sink),
             Log::default(),
-            3,
-            batch_bytes,
+            Limits {
+                batch: 3,
+                batch_bytes,
+                waiting_dirs: WAITING_DIRS,
+            },
         )
         .unwrap()
     }
@@ -429,6 +473,52 @@ mod tests {
         let mut got = got.into_inner().unwrap();
         got.sort();
         assert_eq!(got, [1, 2, 2, 2, 2, 2]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn directories_do_not_pile_up_waiting() {
+        // many empty directories, and a chain deeper than the threads read
+        // inside each other
+        let dir = tree("waiting", 0);
+        for i in 0..300 {
+            fs::create_dir(dir.join(format!("d{i:03}"))).unwrap();
+        }
+        let mut deep = dir.join("deep");
+        for _ in 0..INLINE_DEPTH + 10 {
+            deep.push("x");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("bottom"), b"").unwrap();
+        let guard = AtimeGuard::new(true);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let res = pool
+            .install(|| {
+                walk_batched(
+                    &dir,
+                    false,
+                    None,
+                    MatchMode::Name,
+                    false,
+                    &guard,
+                    None,
+                    Log::default(),
+                    Limits {
+                        waiting_dirs: 4,
+                        ..LIMITS
+                    },
+                )
+            })
+            .unwrap();
+        // root, sub, 300, deep and its chain: all read, every file found
+        assert_eq!(res.stats.dirs, 1 + 1 + 300 + 1 + INLINE_DEPTH as u64 + 10);
+        assert_eq!(res.files.len(), 2);
+        // without the limit, all 300 would wait at once; one more may: the
+        // chain past INLINE_DEPTH
+        assert!(res.stats.waiting_peak <= 5, "{}", res.stats.waiting_peak);
         fs::remove_dir_all(&dir).unwrap();
     }
 

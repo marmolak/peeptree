@@ -358,8 +358,9 @@ The list of files and their names take memory, about 1.2 KiB per file
 
 In SQLite, memory hardly grows with the number of files (200,000 files:
 53 MiB), also when they are all in one directory (it is read in parts of
-4096 files) or most of them share a name (they are named in parts too), at
-the cost of time (12 s instead of 2.4 s for those 200,000) and slower first
+4096 files), most of them share a name (they are named in parts too) or
+the tree has millions of directories (at most 65,536 wait to be read; past
+that a thread reads a directory where it finds it), at the cost of time (12 s instead of 2.4 s for those 200,000) and slower first
 lookups in the view. Names, the manifest and the view are the
 same either way; which store was used is only recorded in the index (`run`
 table, key `store`) and on stderr. The directories `--unpack` makes always
