@@ -43,7 +43,8 @@ pub struct Ubi {
     pub skipped: usize,
     /// Volumes not read because of a limit, with the reason.
     pub omitted: Vec<String>,
-    /// The last block, cut short by the end of the data and not read.
+    /// What the end of the data holds that is not read: a block cut short,
+    /// or data that is not a block of the image (an error, not a limit).
     pub cut_short: Option<String>,
 }
 
@@ -77,7 +78,8 @@ fn peb_size(data: &[u8], data_offset: usize) -> Option<usize> {
 /// begins with an erase counter header, erased ones too (binwalk measures
 /// by the written blocks only, and ends an image at the first erased one).
 /// A last block cut short by the end of the data is included, for
-/// [`read`] to report. None: no UBI image starts here.
+/// [`read`] to report, even when only its magic is left of its header (a
+/// shorter end is not told from other data). None: no UBI image starts here.
 pub fn extent(data: &[u8]) -> Option<usize> {
     if !header_ok(&data[..data.len().min(HDR_LEN)], EC_MAGIC) {
         return None;
@@ -87,7 +89,16 @@ pub fn extent(data: &[u8]) -> Option<usize> {
     while end < data.len() && header_ok(&data[end..data.len().min(end + HDR_LEN)], EC_MAGIC) {
         end = data.len().min(end + peb);
     }
+    if cut_in_header(&data[end..]) {
+        end = data.len();
+    }
     Some(end)
+}
+
+/// The end of the data is a block cut short inside its header: too short
+/// to check, but it starts as one.
+fn cut_in_header(rest: &[u8]) -> bool {
+    rest.len() < HDR_LEN && rest.starts_with(EC_MAGIC)
 }
 
 struct Leb {
@@ -164,14 +175,32 @@ pub fn read(
     let paid = Paid(index, Some(give));
     let mut ubi = assemble(data, peb, vid_offset, data_offset, take);
     drop(paid);
-    // a block cut short by the end of the data: its volume lacks it
+    // what is left after the last whole block is not read: a block cut
+    // short by the end of the data (its volume lacks it), or data the image
+    // was measured to hold that is not a block of it (erased flash is not
+    // worth a word)
     let rest = &data[blocks * peb..];
-    if header_ok(&rest[..rest.len().min(HDR_LEN)], EC_MAGIC) {
-        let why = format!(
+    let why = if header_ok(&rest[..rest.len().min(HDR_LEN)], EC_MAGIC) {
+        Some(format!(
             "the last erase block is cut short ({} of {peb} bytes) and not read: \
              a volume may lack it",
             rest.len()
-        );
+        ))
+    } else if cut_in_header(rest) {
+        Some(format!(
+            "the last erase block is cut short inside its header ({} of {peb} bytes) and \
+             not read: a volume may lack it",
+            rest.len()
+        ))
+    } else if rest.iter().any(|&b| b != 0xff) {
+        Some(format!(
+            "{} bytes after the last erase block are not a block of the image and are not read",
+            rest.len()
+        ))
+    } else {
+        None
+    };
+    if let Some(why) = why {
         match &mut ubi {
             Ok(u) => u.cut_short = Some(why),
             Err(e) => *e = format!("{e}; {why}"),
@@ -406,6 +435,37 @@ pub mod tests {
         // what follows an image is not a block of it
         let ubi = read(&img, |_| Ok(()), |_| {}).unwrap();
         assert!(ubi.cut_short.is_none());
+    }
+
+    #[test]
+    fn the_end_of_an_image_is_told_apart() {
+        let usable = PEB - DATA;
+        let mut whole = block(0, 0, 1, true, &vec![b'A'; usable]);
+        whole.extend(block(0, 1, 2, true, &vec![b'B'; usable]));
+        let end = |tail: &[u8]| {
+            let mut img = whole.clone();
+            img.extend(tail);
+            (
+                extent(&img),
+                read(&img, |_| Ok(()), |_| {}).unwrap().cut_short,
+            )
+        };
+        // a block cut short inside its header: only its magic is left
+        let (ext, why) = end(&block(0, 2, 3, true, b"C")[..20]);
+        assert_eq!(ext, Some(2 * PEB + 20));
+        assert!(why.unwrap().contains("cut short inside its header (20 of"));
+        // erased flash: nothing to say
+        assert_eq!(end(&[0xff; 100]), (Some(2 * PEB), None));
+        // data the image was measured to hold, but not a block of it: not
+        // in the extent, and reported when it is in the data read
+        let (ext, why) = end(&[0x55; 100]);
+        assert_eq!(ext, Some(2 * PEB));
+        assert_eq!(
+            why.as_deref(),
+            Some("100 bytes after the last erase block are not a block of the image and are not read")
+        );
+        // too little left to tell: not in the extent
+        assert_eq!(end(b"UB").0, Some(2 * PEB));
     }
 
     #[test]

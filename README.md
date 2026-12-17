@@ -262,7 +262,9 @@ ax53.bin.unpacked/
   SquashFS root file system in a volume is opened too. The image reaches
   as far as its blocks have UBI headers, erased (free) blocks included,
   which binwalk alone would take for the end of the image; a last block
-  cut short by the end of the data is reported as an error. UBIFS, a file
+  cut short by the end of the data (even inside its header) is reported as
+  an error, and so is data that binwalk counts to the image but that is
+  not a block of it (erased flash, all `0xFF`, is not). UBIFS, a file
   system on top of UBI, is not read; nor is JFFS2.
 - U-Boot FIT images (a device tree holding the kernel, device trees and
   ramdisks, common in ARM firmware) show each of their images as a part
