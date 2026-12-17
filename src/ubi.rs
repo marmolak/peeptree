@@ -136,6 +136,16 @@ fn names(layout: &[u8]) -> BTreeMap<u32, String> {
 /// volume's list (16 bytes, in a `Vec` up to twice as large as needed).
 pub const INDEX_COST: u64 = 160;
 
+/// And the volume names, at most: 128 of up to 127 bytes, each in a
+/// `BTreeMap` entry (key and `String`, 32 bytes) in a node that may be only
+/// half full.
+pub const NAMES_COST: u64 = 128 * (127 + 2 * 32);
+
+/// What the index of `blocks` blocks is paid for with.
+pub fn index_cost(blocks: usize) -> u64 {
+    blocks as u64 * INDEX_COST + NAMES_COST
+}
+
 /// Read the image in `data`. `take(n)` is asked before each volume of `n`
 /// bytes is assembled and says whether it may be (memory limits); the index
 /// of the blocks is paid for with it first, and given back with `give` when
@@ -158,7 +168,7 @@ pub fn read(
         ));
     }
     let blocks = data.len() / peb;
-    let index = blocks as u64 * INDEX_COST;
+    let index = index_cost(blocks);
     if let Err(why) = take(index) {
         return Ok(Ubi {
             peb_size: peb,
@@ -472,7 +482,7 @@ pub mod tests {
     fn the_index_is_paid_for_first_and_given_back() {
         let mut img = block(0, 0, 1, false, b"ok");
         img.extend(block(0, 1, 2, false, b"!"));
-        let index = 2 * INDEX_COST;
+        let index = index_cost(2);
         let asked = std::cell::RefCell::new(Vec::new());
         let given = std::cell::Cell::new(0);
         let ubi = read(
@@ -516,14 +526,14 @@ pub mod tests {
             read(
                 &img,
                 |n| match n {
-                    n if n == 2 * INDEX_COST => Ok(()),
+                    n if n == index_cost(2) => Ok(()),
                     _ => panic!("a parser bug while the volumes are put together"),
                 },
                 |n| given.set(given.get() + n),
             )
         }));
         assert!(r.is_err());
-        assert_eq!(given.get(), 2 * INDEX_COST);
+        assert_eq!(given.get(), index_cost(2));
     }
 
     #[test]
@@ -539,7 +549,7 @@ pub mod tests {
             &img,
             // the index (two blocks) fits, the volume does not
             |n| {
-                if n != 2 * INDEX_COST {
+                if n != index_cost(2) {
                     Err("too big".into())
                 } else {
                     Ok(())
