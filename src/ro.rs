@@ -29,7 +29,10 @@ pub fn open_readonly(path: &Path) -> io::Result<File> {
 pub fn read_full_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
-        match file.read_at(&mut buf[n..], offset + n as u64) {
+        let at = offset
+            .checked_add(n as u64)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        match file.read_at(&mut buf[n..], at) {
             Ok(0) => break,
             Ok(k) => n += k,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}

@@ -54,8 +54,16 @@ impl Open {
     /// Up to `size` bytes at `offset` of the part this handle shows.
     fn read(&self, offset: u64, size: u32) -> io::Result<Vec<u8>> {
         let want = (size as u64).min(self.len.saturating_sub(offset)) as usize;
+        if want == 0 {
+            // at or past the end: also an offset no file has
+            return Ok(Vec::new());
+        }
+        let at = self
+            .base
+            .checked_add(offset)
+            .ok_or(io::ErrorKind::InvalidInput)?;
         let mut buf = vec![0u8; want];
-        let n = crate::ro::read_full_at(&self.file, &mut buf, self.base + offset)?;
+        let n = crate::ro::read_full_at(&self.file, &mut buf, at)?;
         buf.truncate(n);
         Ok(buf)
     }
@@ -680,6 +688,17 @@ mod tests {
         assert_eq!(open.read(3, 100).unwrap(), b"56");
         assert_eq!(open.read(1, 2).unwrap(), b"34");
         assert_eq!(open.read(5, 100).unwrap(), b"");
+        // offsets a reader may send that no file has: nothing, not a panic
+        assert_eq!(open.read(u64::MAX, 100).unwrap(), b"");
+        let far = Open {
+            file: open.file.try_clone().unwrap(),
+            base: u64::MAX - 2,
+            len: 5,
+        };
+        assert_eq!(
+            far.read(3, 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
         assert_eq!(open.read(99, 100).unwrap(), b"");
     }
 
