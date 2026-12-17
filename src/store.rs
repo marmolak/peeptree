@@ -56,66 +56,69 @@ pub fn create(path: &Path) -> rusqlite::Result<Connection> {
 
 /// A thread that writes what the scan finds; send batches, then drop the
 /// sender and join to get the connection back.
+#[allow(clippy::type_complexity)]
 pub fn writer(
     db: Connection,
     add_ext: bool,
-) -> (
+) -> std::io::Result<(
     SyncSender<Vec<Found>>,
     JoinHandle<rusqlite::Result<Connection>>,
-) {
+)> {
     // bounded: the scan waits for the database instead of piling up memory
     let (tx, rx) = sync_channel::<Vec<Found>>(64);
-    let handle = std::thread::spawn(move || {
-        let mut db = db;
-        let t = db.transaction()?;
-        {
-            let mut ins = t.prepare(
+    let handle = std::thread::Builder::new()
+        .name("index writer".into())
+        .spawn(move || {
+            let mut db = db;
+            let t = db.transaction()?;
+            {
+                let mut ins = t.prepare(
                 "INSERT INTO scan VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, \
                  ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             )?;
-            for batch in rx {
-                for f in batch {
-                    let base = f.path.file_name().unwrap_or_default().as_bytes();
-                    let added = match (&f.content, add_ext) {
-                        (Some(t), true) => crate::ext::content_ext(base, t),
-                        _ => None,
-                    };
-                    let view_base = match added {
-                        Some(e) => naming::with_ext(base, e),
-                        None => base.to_vec(),
-                    };
-                    let m = &f.meta;
-                    ins.execute(params![
-                        f.rel.as_os_str().as_bytes(),
-                        base,
-                        view_base,
-                        added.is_some(),
-                        f.content.map(|t| t.mime_type()),
-                        m.dev as i64,
-                        m.ino as i64,
-                        m.mode,
-                        m.nlink as i64,
-                        m.uid,
-                        m.gid,
-                        m.size as i64,
-                        m.blocks as i64,
-                        m.blksize as i64,
-                        m.atime.0,
-                        m.atime.1,
-                        m.mtime.0,
-                        m.mtime.1,
-                        m.ctime.0,
-                        m.ctime.1,
-                        m.crtime.map(|c| c.0),
-                        m.crtime.map(|c| c.1),
-                    ])?;
+                for batch in rx {
+                    for f in batch {
+                        let base = f.path.file_name().unwrap_or_default().as_bytes();
+                        let added = match (&f.content, add_ext) {
+                            (Some(t), true) => crate::ext::content_ext(base, t),
+                            _ => None,
+                        };
+                        let view_base = match added {
+                            Some(e) => naming::with_ext(base, e),
+                            None => base.to_vec(),
+                        };
+                        let m = &f.meta;
+                        ins.execute(params![
+                            f.rel.as_os_str().as_bytes(),
+                            base,
+                            view_base,
+                            added.is_some(),
+                            f.content.map(|t| t.mime_type()),
+                            m.dev as i64,
+                            m.ino as i64,
+                            m.mode,
+                            m.nlink as i64,
+                            m.uid,
+                            m.gid,
+                            m.size as i64,
+                            m.blocks as i64,
+                            m.blksize as i64,
+                            m.atime.0,
+                            m.atime.1,
+                            m.mtime.0,
+                            m.mtime.1,
+                            m.ctime.0,
+                            m.ctime.1,
+                            m.crtime.map(|c| c.0),
+                            m.crtime.map(|c| c.1),
+                        ])?;
+                    }
                 }
             }
-        }
-        t.commit()?;
-        Ok(db)
-    });
-    (tx, handle)
+            t.commit()?;
+            Ok(db)
+        })?;
+    Ok((tx, handle))
 }
 
 /// After the scan: the files in relative-path order (ids 1, 2, ...), named

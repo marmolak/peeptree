@@ -409,7 +409,8 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     let open_store = || -> Result<Opened, String> {
         let (path, temp) = store_file(index_out.as_ref().map(|o| o.partial.as_path()), &source)?;
         let db = store::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let (tx, writer) = store::writer(db, cli.add_ext);
+        let (tx, writer) = store::writer(db, cli.add_ext)
+            .map_err(|e| format!("cannot start the index writer: {e}"))?;
         Ok(Opened {
             path,
             temp,
@@ -514,7 +515,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
             cli.unpack_max_mib.saturating_mul(1 << 20),
             cli.unpack_mem_mib.saturating_mul(1 << 20),
             cli.unpack_max_depth,
-        );
+        )?;
         unpacker.stats.problems = errlog::Log::spilling(errlog::IN_MEMORY, spill_to);
         match &store {
             None => {

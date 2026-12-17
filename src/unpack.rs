@@ -1362,8 +1362,8 @@ impl Unpacker {
     /// Files larger than `max_size` are not scanned; decompressed data may
     /// take `mem_limit` bytes in all; formats in formats are opened
     /// `max_depth` levels deep.
-    pub fn new(max_size: u64, mem_limit: u64, max_depth: u32) -> Self {
-        Unpacker {
+    pub fn new(max_size: u64, mem_limit: u64, max_depth: u32) -> Result<Self, String> {
+        Ok(Unpacker {
             binwalk: binwalk::Binwalk::new(),
             budget: Budget {
                 max_depth,
@@ -1373,10 +1373,10 @@ impl Unpacker {
             pool: rayon::ThreadPoolBuilder::new()
                 .num_threads(rayon::current_num_threads().min(4))
                 .build()
-                .expect("thread pool"),
+                .map_err(|e| format!("cannot start the threads for --unpack: {e}"))?,
             max_size,
             stats: Stats::default(),
-        }
+        })
     }
 
     /// Scan `items`, given in view order (so new names are deterministic).

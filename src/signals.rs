@@ -45,19 +45,32 @@ pub fn install() -> io::Result<Receiver<()>> {
         }
     }
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || loop {
-        let mut sig = 0;
-        if unsafe { libc::sigwait(&set, &mut sig) } != 0 {
-            continue;
-        }
-        if !MOUNTED.load(SeqCst) {
-            // Still scanning: only temporary files to clean up.
-            remove_temp_files();
-            eprintln!("peeptree: interrupted");
-            std::process::exit(130);
-        }
-        let _ = tx.send(());
-    });
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || loop {
+            let mut sig = 0;
+            let r = unsafe { libc::sigwait(&set, &mut sig) };
+            if r != 0 {
+                // cannot happen with a valid set (EINVAL); were it to, the
+                // signals could never be seen again: stop the run as one
+                // would, not spin here
+                let e = io::Error::from_raw_os_error(r);
+                eprintln!("peeptree: cannot wait for signals ({e}); stopping");
+                if !MOUNTED.load(SeqCst) {
+                    remove_temp_files();
+                    std::process::exit(1);
+                }
+                let _ = tx.send(());
+                return;
+            }
+            if !MOUNTED.load(SeqCst) {
+                // Still scanning: only temporary files to clean up.
+                remove_temp_files();
+                eprintln!("peeptree: interrupted");
+                std::process::exit(130);
+            }
+            let _ = tx.send(());
+        })?;
     Ok(rx)
 }
 
