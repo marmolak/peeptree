@@ -112,7 +112,7 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     fn err(&self, path: &Path, message: String) {
-        self.errors.lock().unwrap().push(ScanError {
+        crate::lock(&self.errors).push(ScanError {
             path: path.to_path_buf(),
             message,
         });
@@ -126,7 +126,7 @@ impl Ctx<'_> {
                     self.stop.store(true, Relaxed);
                 }
             }
-            None => self.files.lock().unwrap().extend(files),
+            None => crate::lock(&self.files).extend(files),
         }
     }
 }
@@ -201,8 +201,8 @@ pub(crate) fn walk_batched(
     rayon::scope(|s| walk_dir(s, &ctx, root.to_path_buf(), root_meta.dev()));
 
     Ok(WalkResult {
-        files: ctx.files.into_inner().unwrap(),
-        errors: ctx.errors.into_inner().unwrap(),
+        files: ctx.files.into_inner().unwrap_or_else(|e| e.into_inner()),
+        errors: ctx.errors.into_inner().unwrap_or_else(|e| e.into_inner()),
         stats: Stats {
             dirs: ctx.dirs.into_inner(),
             symlinks: ctx.symlinks.into_inner(),

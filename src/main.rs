@@ -877,7 +877,7 @@ impl<'a> Switch<'a> {
 
     /// Takes a batch; false: the store failed, stop the scan.
     fn push(&self, batch: Vec<walk::Found>) -> bool {
-        let mut st = self.state.lock().unwrap();
+        let mut st = crate::lock(&self.state);
         let files = match &mut *st {
             // a closed channel: the writer failed, finish() says why
             SwitchState::Sqlite(o) => return o.tx.send(batch).is_ok(),
@@ -923,7 +923,7 @@ impl<'a> Switch<'a> {
     }
 
     fn finish(self) -> Outcome {
-        match self.state.into_inner().unwrap() {
+        match self.state.into_inner().unwrap_or_else(|e| e.into_inner()) {
             SwitchState::Memory(files) => Outcome::Memory(files),
             SwitchState::Failed(e) => Outcome::Failed(e),
             SwitchState::Sqlite(Opened {
