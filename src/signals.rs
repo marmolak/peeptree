@@ -16,17 +16,17 @@ static TEMP_FILES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// Delete `path` if the run is interrupted (it holds case data).
 pub fn remove_on_interrupt(path: PathBuf) {
-    TEMP_FILES.lock().unwrap().push(path);
+    crate::lock(&TEMP_FILES).push(path);
 }
 
 /// Do not delete `path` after all: it is an output to keep.
 pub fn keep(path: &std::path::Path) {
-    TEMP_FILES.lock().unwrap().retain(|p| p != path);
+    crate::lock(&TEMP_FILES).retain(|p| p != path);
 }
 
 /// Delete the registered temporary files now.
 pub fn remove_temp_files() {
-    for p in TEMP_FILES.lock().unwrap().drain(..) {
+    for p in crate::lock(&TEMP_FILES).drain(..) {
         let _ = std::fs::remove_file(&p);
     }
 }

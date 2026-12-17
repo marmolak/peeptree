@@ -937,6 +937,14 @@ impl<'a> Switch<'a> {
     }
 }
 
+/// Lock `m`, also when a thread panicked holding it: the view's handles,
+/// its store and the list of temporary files stay usable (a panic is caught
+/// or ends a thread, and the data is not left half changed by any of them),
+/// where `unwrap` would make every later call panic too.
+pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Never write anything into the evidence.
 fn ensure_outside(path: &Path, source: &Path) -> Result<(), Box<dyn Error>> {
     let parent = match path.parent() {

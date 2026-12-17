@@ -265,7 +265,7 @@ impl Store {
     // listing or the manifest must not end early unnoticed.
 
     fn one(&self, sql: &str, p: impl rusqlite::Params) -> rusqlite::Result<Option<Entry>> {
-        let db = self.db.lock().unwrap();
+        let db = crate::lock(&self.db);
         let mut s = db.prepare_cached(sql)?;
         s.query_row(p, |r| self.entry(r)).optional()
     }
@@ -283,14 +283,14 @@ impl Store {
     /// Whether a name is taken in the root (folded as the view folds it).
     pub fn taken(&self, name: &[u8]) -> rusqlite::Result<bool> {
         let key = fold(name, self.fold_case);
-        let db = self.db.lock().unwrap();
+        let db = crate::lock(&self.db);
         let mut s = db.prepare_cached("SELECT EXISTS (SELECT 1 FROM files WHERE key = ?1)")?;
         s.query_row([key], |r| r.get(0))
     }
 
     /// Up to `limit` (id, name) pairs after `after`, in id order.
     pub fn list(&self, after: u64, limit: usize) -> rusqlite::Result<Vec<(u64, OsString)>> {
-        let db = self.db.lock().unwrap();
+        let db = crate::lock(&self.db);
         let mut s =
             db.prepare_cached("SELECT id, name FROM files WHERE id > ?1 ORDER BY id LIMIT ?2")?;
         let rows = s.query_map(params![after as i64, limit as i64], |r| {
@@ -316,7 +316,7 @@ impl Store {
     /// How many files, how many named differently from their basename, and
     /// how many got an extension from their content.
     pub fn counts(&self) -> rusqlite::Result<(u64, u64, u64)> {
-        let db = self.db.lock().unwrap();
+        let db = crate::lock(&self.db);
         db.query_row(
             "SELECT count(*), coalesce(sum(name != base), 0), coalesce(sum(generated), 0)
              FROM files",
@@ -362,7 +362,7 @@ impl Store {
         limit: usize,
         mut f: impl FnMut(Entry),
     ) -> rusqlite::Result<()> {
-        let db = self.db.lock().unwrap();
+        let db = crate::lock(&self.db);
         let mut s = db.prepare_cached("SELECT * FROM files WHERE id > ?1 ORDER BY id LIMIT ?2")?;
         let mut rows = s.query(params![after as i64, limit as i64])?;
         while let Some(r) = rows.next()? {
@@ -373,7 +373,7 @@ impl Store {
 
     /// Run `f` on the database (writing the index into the same file).
     pub fn with_db<T>(&self, f: impl FnOnce(&mut Connection) -> T) -> T {
-        f(&mut self.db.lock().unwrap())
+        f(&mut crate::lock(&self.db))
     }
 }
 
@@ -454,6 +454,19 @@ pub mod tests {
         let rows: Vec<_> = store.rows().collect();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].is_err());
+    }
+
+    #[test]
+    fn a_panic_holding_the_store_does_not_break_it() {
+        let store = sample(2);
+        // a view call that panics while it holds the database
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.with_db(|_| panic!("a bug in a FUSE call"))
+        }));
+        assert!(r.is_err());
+        // the next calls are served, not panics
+        assert_eq!(store.lookup(b"f1").unwrap().unwrap().found.meta.ino, 11);
+        assert_eq!(store.list(0, 10).unwrap().len(), 2);
     }
 
     /// The SQL naming must give exactly what naming::assign gives.

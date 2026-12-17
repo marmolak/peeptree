@@ -426,7 +426,7 @@ impl FlatFs {
             Ok(file) => {
                 let fh = self.next_fh.fetch_add(1, Relaxed);
                 let open = Arc::new(Open { file, base, len });
-                self.handles.lock().unwrap().insert(fh, open);
+                crate::lock(&self.handles).insert(fh, open);
                 reply.opened(FileHandle(fh), FopenFlags::empty());
             }
             Err(e) => reply.error(Errno::from(e)),
@@ -575,7 +575,7 @@ impl Filesystem for FlatFs {
                 _ => reply.error(Errno::EBADF),
             };
         }
-        let Some(open) = self.handles.lock().unwrap().get(&fh.0).cloned() else {
+        let Some(open) = crate::lock(&self.handles).get(&fh.0).cloned() else {
             return reply.error(Errno::EBADF);
         };
         // Serve reads on the thread pool so thumbnailers can read many files at once.
@@ -595,7 +595,7 @@ impl Filesystem for FlatFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.handles.lock().unwrap().remove(&fh.0);
+        crate::lock(&self.handles).remove(&fh.0);
         reply.ok();
     }
 
