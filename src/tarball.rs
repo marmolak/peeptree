@@ -15,6 +15,49 @@ const FREE_METADATA: u64 = 64 << 10;
 /// long even once cleaned of `./` and `//` (which may shorten them).
 const RAW_PATH_MAX: usize = 4 * MAX_PATH_LEN;
 
+/// What an entry's pax records hold, as far as they could be read.
+#[derive(Default)]
+struct Pax {
+    /// About the memory the tar reader holds for them.
+    bytes: u64,
+    /// Why some could not be read.
+    damaged: Option<String>,
+    /// The keys set (the first few, each once).
+    keys: Vec<String>,
+}
+
+impl Pax {
+    fn of<R: Read>(e: &mut tar::Entry<R>) -> Pax {
+        let mut pax = Pax::default();
+        let exts = match e.pax_extensions() {
+            Ok(Some(exts)) => exts,
+            Ok(None) => return pax,
+            Err(err) => {
+                pax.damaged = Some(format!("its pax records cannot be read ({err})"));
+                return pax;
+            }
+        };
+        let mut bad = 0;
+        for x in exts {
+            match x {
+                Ok(x) => {
+                    pax.bytes += (x.key_bytes().len() + x.value_bytes().len() + 8) as u64;
+                    let key =
+                        String::from_utf8_lossy(&x.key_bytes()[..x.key_bytes().len().min(64)]);
+                    if pax.keys.len() < 8 && !pax.keys.iter().any(|k| *k == key) {
+                        pax.keys.push(key.into_owned());
+                    }
+                }
+                Err(_) => bad += 1,
+            }
+        }
+        if bad > 0 {
+            pax.damaged = Some(format!("{bad} of its pax records are damaged and not used"));
+        }
+        pax
+    }
+}
+
 /// Read the archive in `data`. `take(n)` is asked before each file of `n`
 /// bytes is kept and says whether it may be (memory limits).
 pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<Image, String> {
@@ -39,15 +82,10 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
         // records whole before the entry comes out: past a size no real
         // archive needs, that is paid for (it may be as large as the
         // archive), and the path is not copied whole as well.
-        let pax: u64 = match e.pax_extensions() {
-            Ok(Some(exts)) => exts
-                .map(|x| x.map_or(0, |x| x.key_bytes().len() + x.value_bytes().len() + 8))
-                .sum::<usize>() as u64,
-            _ => 0,
-        };
+        let pax = Pax::of(&mut e);
         let path = e.path_bytes();
         let link_len = e.link_name_bytes().map_or(0, |l| l.len());
-        let held = pax + path.len() as u64 + link_len as u64;
+        let held = pax.bytes + path.len() as u64 + link_len as u64;
         if held > FREE_METADATA && !b.hold(held, &path) {
             break;
         }
@@ -56,6 +94,17 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
         } else {
             (path.into_owned(), None)
         };
+        // The tar reader skips pax records it cannot read and takes the
+        // tar header's name, link and metadata instead: said, as the entry
+        // may then not be shown as the archive meant it.
+        let global = e.header().entry_type() == EntryType::XGlobalHeader;
+        if let (Some(why), false) = (&pax.damaged, global) {
+            b.problem(format!(
+                "{}: {why}; its name, link target and metadata are taken from the tar header \
+                 and may not be the ones the archive meant",
+                String::from_utf8_lossy(&raw_path)
+            ));
+        }
         let h = e.header();
         // a field the header has but cannot be read is shown as 0, and said
         let mut unreadable = Vec::new();
@@ -131,11 +180,29 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
                     }
                 }
             }
+            // global pax records are not applied by the tar reader: what
+            // they would set (other than a comment) is said
+            EntryType::XGlobalHeader => {
+                let keys: Vec<&str> = pax
+                    .keys
+                    .iter()
+                    .filter(|k| *k != "comment")
+                    .map(|k| k.as_str())
+                    .collect();
+                if !keys.is_empty() {
+                    b.problem(format!(
+                        "a global pax header sets {}, which is not applied: the entries after \
+                         it are shown as their own headers say",
+                        keys.join(", ")
+                    ));
+                }
+                if let Some(why) = &pax.damaged {
+                    b.problem(format!("a global pax header: {why}"));
+                }
+                continue;
+            }
             // pax and GNU metadata records: already applied to their entry
-            EntryType::XGlobalHeader
-            | EntryType::XHeader
-            | EntryType::GNULongName
-            | EntryType::GNULongLink => continue,
+            EntryType::XHeader | EntryType::GNULongName | EntryType::GNULongLink => continue,
             other => EntryKind::Omitted(format!("unsupported tar entry type {other:?}")),
         };
         // a file, or one not read for a limit: hard links to it get the same
@@ -292,27 +359,37 @@ pub mod tests {
 
     /// One small file at `path`, after pax records `pax`, then another.
     fn with_metadata(path: &str, pax: &[(&str, &[u8])]) -> Vec<u8> {
-        let mut b = tar::Builder::new(Vec::new());
-        if !pax.is_empty() {
-            // "LEN key=value\n", LEN counting itself
-            let mut records = Vec::new();
-            for (k, v) in pax {
-                let body = k.len() + v.len() + 3;
-                let mut len = body + 1;
-                while len != body + len.to_string().len() {
-                    len = body + len.to_string().len();
-                }
-                records.extend(format!("{len} {k}=").as_bytes());
-                records.extend(*v);
-                records.push(b'\n');
+        with_pax(path, &records(pax), EntryType::XHeader)
+    }
+
+    /// Pax records: "LEN key=value\n", LEN counting itself.
+    fn records(pax: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut records = Vec::new();
+        for (k, v) in pax {
+            let body = k.len() + v.len() + 3;
+            let mut len = body + 1;
+            while len != body + len.to_string().len() {
+                len = body + len.to_string().len();
             }
+            records.extend(format!("{len} {k}=").as_bytes());
+            records.extend(*v);
+            records.push(b'\n');
+        }
+        records
+    }
+
+    /// One small file at `path`, after the pax `records` (of type `kind`,
+    /// for the next entry or global), then another.
+    fn with_pax(path: &str, records: &[u8], kind: EntryType) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        if !records.is_empty() {
             let mut h = tar::Header::new_ustar();
-            h.set_entry_type(EntryType::XHeader);
+            h.set_entry_type(kind);
             h.set_mode(0o644);
             h.set_uid(0);
             h.set_gid(0);
             h.set_size(records.len() as u64);
-            b.append_data(&mut h, "PaxHeader", &records[..]).unwrap();
+            b.append_data(&mut h, "PaxHeader", records).unwrap();
         }
         let mut add = |path: &str| {
             let mut h = tar::Header::new_gnu();
@@ -326,6 +403,51 @@ pub mod tests {
         add(path);
         add("after");
         b.into_inner().unwrap()
+    }
+
+    #[test]
+    fn damaged_pax_records_are_reported() {
+        // read: the archive's name for the entry
+        let good = with_metadata("old-name.bin", &[("path", b"new-name.bin")]);
+        let img = read(&good, |_| Ok(())).unwrap();
+        assert_eq!(img.entries[0].path, b"new-name.bin");
+        assert!(img.problems.is_empty(), "{:?}", img.problems);
+        // a wrong length: the tar reader skips it and the header's name is
+        // shown, which is said
+        let bad = with_pax(
+            "old-name.bin",
+            b"5 path=very-long-original-name.bin\n",
+            EntryType::XHeader,
+        );
+        let img = read(&bad, |_| Ok(())).unwrap();
+        assert_eq!(img.entries[0].path, b"old-name.bin");
+        assert_eq!(
+            img.problems,
+            [
+                "old-name.bin: 1 of its pax records are damaged and not used; its name, link \
+              target and metadata are taken from the tar header and may not be the ones the \
+              archive meant"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_global_pax_header_is_reported() {
+        let archive = with_pax(
+            "file",
+            &records(&[("comment", b"made by hand"), ("uid", b"7"), ("path", b"x")]),
+            EntryType::XGlobalHeader,
+        );
+        let img = read(&archive, |_| Ok(())).unwrap();
+        assert_eq!(img.entries[0].path, b"file");
+        assert_eq!(img.entries[0].meta.uid, 0);
+        assert_eq!(
+            img.problems,
+            [
+                "a global pax header sets uid, path, which is not applied: the entries after it \
+              are shown as their own headers say"
+            ]
+        );
     }
 
     #[test]
