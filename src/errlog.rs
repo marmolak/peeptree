@@ -3,6 +3,9 @@
 //! kept in memory, the rest go to a temporary file that has no name (it is
 //! deleted as soon as it is made, so nothing is left behind, whatever ends
 //! the run), and they are read back in order when they are written out.
+//! Should that file fail (a full disk), the rest are only counted, and one
+//! record at the end says how many are missing: memory stays bounded when
+//! things go wrong, which is when it matters.
 
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
@@ -11,6 +14,8 @@ use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 pub trait Record: Sized {
     fn put(&self, w: &mut dyn Write) -> io::Result<()>;
     fn get(r: &mut dyn Read) -> io::Result<Self>;
+    /// The record that stands for the ones that could not be kept.
+    fn lost(message: String) -> Self;
     /// A limit chosen by the user rather than an error.
     fn is_limit(&self) -> bool {
         false
@@ -30,9 +35,11 @@ pub struct Log<T> {
     file: Option<File>,
     /// Records in the file, after the first `keep` in memory.
     in_file: usize,
-    /// The file could not be made or written: the rest stays in memory
-    /// (said once on stderr), as losing errors is worse.
-    failed: bool,
+    /// Why the file could not be made or written: the rest are only
+    /// counted (said once on stderr).
+    failed: Option<String>,
+    /// Records not kept since.
+    lost: usize,
     len: usize,
     limits: usize,
 }
@@ -46,7 +53,8 @@ impl<T> Default for Log<T> {
             open: None,
             file: None,
             in_file: 0,
-            failed: false,
+            failed: None,
+            lost: 0,
             len: 0,
             limits: 0,
         }
@@ -68,16 +76,20 @@ impl<T: Record> Log<T> {
         if t.is_limit() {
             self.limits += 1;
         }
-        if self.mem.len() < self.keep || self.failed {
+        if self.mem.len() < self.keep {
             return self.mem.push(t);
+        }
+        if self.failed.is_some() {
+            self.lost += 1;
+            return;
         }
         if let Err(e) = self.spill(&t) {
             eprintln!(
-                "peeptree: WARNING: cannot write errors to a temporary file ({e}); keeping \
-                 them in memory"
+                "peeptree: WARNING: cannot write errors to a temporary file ({e}); the rest \
+                 are only counted"
             );
-            self.failed = true;
-            self.mem.push(t);
+            self.failed = Some(e.to_string());
+            self.lost += 1;
         }
     }
 
@@ -112,12 +124,10 @@ impl<T: Record> Log<T> {
         self.limits
     }
 
-    /// Every record, in the order they came, to `f`.
+    /// Every record, in the order they came, to `f`, and then one for those
+    /// that could not be kept.
     pub fn for_each(&mut self, mut f: impl FnMut(&T) -> io::Result<()>) -> io::Result<()> {
-        // the first ones in memory, then the file, then any kept in memory
-        // after the file failed
-        let first = self.mem.len().min(self.keep);
-        for t in &self.mem[..first] {
+        for t in &self.mem {
             f(t)?;
         }
         if let Some(file) = &mut self.file {
@@ -129,8 +139,12 @@ impl<T: Record> Log<T> {
             file.seek(SeekFrom::Start(end))?;
             read?;
         }
-        for t in &self.mem[first..] {
-            f(t)?;
+        if let Some(why) = &self.failed {
+            f(&T::lost(format!(
+                "{} more not kept: the temporary file for them could not \
+                 be written ({why})",
+                self.lost
+            )))?;
         }
         Ok(())
     }
@@ -173,6 +187,9 @@ mod tests {
             let mut l = [0];
             r.read_exact(&mut l)?;
             Ok(R(s, l[0] == 1))
+        }
+        fn lost(message: String) -> Self {
+            R(message, false)
         }
         fn is_limit(&self) -> bool {
             self.1
@@ -217,10 +234,16 @@ mod tests {
     #[test]
     fn without_a_file_nothing_is_lost() {
         let mut log = Log::spilling(1, std::sync::Arc::new(|| Err(io::ErrorKind::Other.into())));
-        for i in 0..3 {
-            log.push(R(format!("e{i}"), false));
+        for i in 0..1000 {
+            log.push(R(format!("e{i}"), i % 2 == 1));
         }
-        assert_eq!(all(&mut log), ["e0", "e1", "e2"]);
+        // counted, but not kept
+        assert_eq!(log.mem.len(), 1);
+        assert_eq!((log.len(), log.limits()), (1000, 500));
+        let got = all(&mut log);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], "e0");
+        assert!(got[1].starts_with("999 more not kept"), "{}", got[1]);
     }
 
     #[test]
@@ -228,10 +251,14 @@ mod tests {
         let mut log = Log::spilling(1, std::sync::Arc::new(tempfile));
         log.push(R("e0".into(), false));
         log.push(R("e1".into(), false));
-        // the disk fills up: what comes next stays in memory
-        log.failed = true;
+        // the disk fills up: what comes next is only counted
+        log.failed = Some("disk full".into());
         log.push(R("e2".into(), false));
-        assert_eq!(all(&mut log), ["e0", "e1", "e2"]);
+        log.push(R("e3".into(), false));
+        let got = all(&mut log);
+        assert_eq!(got[..2], ["e0", "e1"]);
+        assert!(got[2].starts_with("2 more not kept") && got[2].ends_with("(disk full)"));
+        assert_eq!(got.len(), 3);
     }
 
     fn tempfile() -> io::Result<File> {

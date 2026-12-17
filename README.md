@@ -396,7 +396,8 @@ not complete. Peeptree goes on, but says so everywhere:
   are (damaged media can give millions), all are kept: past the first
   4096 they wait in a temporary file that has no name (deleted as soon as
   it is made, in the same directory as a temporary SQLite store), not in
-  memory.
+  memory. Should that file fail (a full disk), the rest are only counted,
+  and the last line says how many are missing.
 - **`kind`:** `error`, or `limit` for what `--unpack-max-mib`,
   `--unpack-mem-mib` and `--unpack-max-depth` left out. Limits are your choice and are listed, but do
   not make a run incomplete, unless `--strict-limits` is given: then they

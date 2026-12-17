@@ -136,6 +136,15 @@ impl crate::errlog::Record for Problem {
     fn is_limit(&self) -> bool {
         self.limit
     }
+
+    fn lost(message: String) -> Self {
+        Problem {
+            path: Vec::new(),
+            source: PathBuf::new(),
+            limit: false,
+            message,
+        }
+    }
 }
 
 #[derive(Default)]

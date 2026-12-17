@@ -475,7 +475,10 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     res.files = Vec::new();
 
     res.errors.for_each(|e| {
-        eprintln!("peeptree: {}: {}", e.path.display(), e.message);
+        match e.path.as_os_str().is_empty() {
+            true => eprintln!("peeptree: {}", e.message),
+            false => eprintln!("peeptree: {}: {}", e.path.display(), e.message),
+        }
         Ok(())
     })?;
     let s = &res.stats;
@@ -568,11 +571,14 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         problems = std::mem::take(&mut u.problems);
         problems.for_each(|p| {
             if !p.limit {
-                eprintln!(
-                    "peeptree: unpack: {}: {}",
-                    String::from_utf8_lossy(&p.path),
-                    p.message
-                );
+                match p.path.is_empty() {
+                    true => eprintln!("peeptree: unpack: {}", p.message),
+                    false => eprintln!(
+                        "peeptree: unpack: {}: {}",
+                        String::from_utf8_lossy(&p.path),
+                        p.message
+                    ),
+                }
             }
             Ok(())
         })?;

@@ -63,6 +63,13 @@ impl errlog::Record for ScanError {
             message: errlog::get_string(r)?,
         })
     }
+
+    fn lost(message: String) -> Self {
+        ScanError {
+            path: PathBuf::new(),
+            message,
+        }
+    }
 }
 
 pub struct WalkResult {
