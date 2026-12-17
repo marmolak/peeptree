@@ -368,9 +368,12 @@ In SQLite, memory hardly grows with the number of files (200,000 files:
 the tree has millions of directories (at most 65,536 wait to be read; past
 that a thread reads a directory where it finds it), at the cost of time
 (12 s instead of 2.4 s for those 200,000) and slower first lookups in the
-view. Files go to SQLite in batches of at most 4096 files or about 1 MiB:
-each scanner thread fills one and four wait for the database, so about
-1 MiB per thread and 4 MiB more at most. Names, the manifest and the view
+view. Files go to SQLite in batches of at most 4096 files or about 1 MiB
+(the limit of one batch, its paths counted by their length, not by what
+the allocator gives them): each scanner thread fills one and four wait
+for the database, so the batches take about 1 MiB per thread and 4 MiB
+more at most. This is a bound that follows from how they are made, not a
+budget they are paid from. Names, the manifest and the view
 are the same either way; which store was used is only recorded in the
 index (`run` table, key `store`) and on stderr. The directories `--unpack`
 makes always stay in memory.
