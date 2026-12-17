@@ -1,11 +1,19 @@
 //! Reading tar archives found by --unpack (ustar, GNU and pax), such as an
 //! OpenWrt sysupgrade image or a configuration backup.
 
-use crate::image::{clean_path, symlink, Builder, EntryKind, Image, Meta};
+use crate::image::{clean_path, symlink, Builder, EntryKind, Image, Meta, MAX_PATH_LEN};
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::sync::Arc;
 use tar::EntryType;
+
+/// Metadata of an entry (long names, pax records) not paid for: far more
+/// than real archives use.
+const FREE_METADATA: u64 = 64 << 10;
+
+/// Stored paths longer than this are not copied whole: not shown, as too
+/// long even once cleaned of `./` and `//` (which may shorten them).
+const RAW_PATH_MAX: usize = 4 * MAX_PATH_LEN;
 
 /// Read the archive in `data`. `take(n)` is asked before each file of `n`
 /// bytes is kept and says whether it may be (memory limits).
@@ -28,7 +36,27 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
             }
             Err(err) => return Err(err.to_string()),
         };
-        let raw_path = e.path_bytes().into_owned();
+        // The tar reader holds an entry's long name, long link name and pax
+        // records whole before the entry comes out: past a size no real
+        // archive needs, that is paid for (it may be as large as the
+        // archive), and the path is not copied whole as well.
+        let pax: u64 = match e.pax_extensions() {
+            Ok(Some(exts)) => exts
+                .map(|x| x.map_or(0, |x| x.key_bytes().len() + x.value_bytes().len() + 8))
+                .sum::<usize>() as u64,
+            _ => 0,
+        };
+        let path = e.path_bytes();
+        let link_len = e.link_name_bytes().map_or(0, |l| l.len());
+        let held = pax + path.len() as u64 + link_len as u64;
+        if held > FREE_METADATA && !b.hold(held, &path) {
+            break;
+        }
+        let (raw_path, too_long) = if path.len() > RAW_PATH_MAX {
+            (path[..MAX_PATH_LEN].to_vec(), Some(path.len()))
+        } else {
+            (path.into_owned(), None)
+        };
         let h = e.header();
         // a field the header has but cannot be read is shown as 0, and said
         let mut unreadable = Vec::new();
@@ -51,9 +79,13 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
                 unreadable.join(", ")
             ));
         }
-        let link = e.link_name_bytes().map(|l| l.into_owned());
+        let link = e.link_name_bytes();
         let entry_type = h.entry_type();
         let kind = match entry_type {
+            _ if too_long.is_some() => EntryKind::OverLimit(format!(
+                "path of {} bytes, longer than {MAX_PATH_LEN} (not shown)",
+                too_long.unwrap_or_default()
+            )),
             EntryType::Directory => EntryKind::Dir,
             EntryType::Symlink => symlink(link.as_deref().unwrap_or_default()),
             EntryType::Link => {
@@ -257,6 +289,97 @@ pub mod tests {
         );
         // whole, nothing to report
         assert!(read(&archive, |_| Ok(())).unwrap().problems.is_empty());
+    }
+
+    /// One small file at `path`, after pax records `pax`, then another.
+    fn with_metadata(path: &str, pax: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut b = tar::Builder::new(Vec::new());
+        if !pax.is_empty() {
+            // "LEN key=value\n", LEN counting itself
+            let mut records = Vec::new();
+            for (k, v) in pax {
+                let body = k.len() + v.len() + 3;
+                let mut len = body + 1;
+                while len != body + len.to_string().len() {
+                    len = body + len.to_string().len();
+                }
+                records.extend(format!("{len} {k}=").as_bytes());
+                records.extend(*v);
+                records.push(b'\n');
+            }
+            let mut h = tar::Header::new_ustar();
+            h.set_entry_type(EntryType::XHeader);
+            h.set_mode(0o644);
+            h.set_uid(0);
+            h.set_gid(0);
+            h.set_size(records.len() as u64);
+            b.append_data(&mut h, "PaxHeader", &records[..]).unwrap();
+        }
+        let mut add = |path: &str| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(EntryType::Regular);
+            h.set_mode(0o644);
+            h.set_uid(0);
+            h.set_gid(0);
+            h.set_size(1);
+            b.append_data(&mut h, path, &b"x"[..]).unwrap();
+        };
+        add(path);
+        add("after");
+        b.into_inner().unwrap()
+    }
+
+    #[test]
+    fn a_huge_path_is_not_copied_whole() {
+        let long = "d".repeat(100_000);
+        let img = read(&with_metadata(&long, &[]), |_| Ok(())).unwrap();
+        let e = &img.entries[0];
+        assert!(e.path.len() <= MAX_PATH_LEN);
+        assert!(
+            matches!(&e.kind, EntryKind::OverLimit(why) if why == "path of 100000 bytes, longer than 4096 (not shown)")
+        );
+        assert_eq!(img.entries[1].path, b"after");
+    }
+
+    #[test]
+    fn huge_metadata_is_paid_for() {
+        let comment = vec![b'c'; 200_000];
+        let archive = with_metadata("first", &[("comment", &comment)]);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let budget = |n| {
+            asked.borrow_mut().push(n);
+            if n > 100_000 {
+                Err("over --unpack-mem-mib".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        let img = read(&archive, budget).unwrap();
+        // the pax records are paid for before the entry: refused, so the
+        // reading stops there
+        assert!(img.entries.is_empty());
+        let stopped = img.stopped.unwrap();
+        assert!(
+            stopped.starts_with(
+                "over --unpack-mem-mib: reading stopped at entry 1 (first), whose metadata takes"
+            ),
+            "{stopped}"
+        );
+        assert_eq!(asked.borrow().len(), 1);
+        assert!(asked.borrow()[0] > 200_000);
+        // small metadata is not paid for
+        let asked = std::cell::RefCell::new(Vec::new());
+        let img = read(&with_metadata("first", &[("comment", b"hi")]), |n| {
+            asked.borrow_mut().push(n);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(img.entries.len(), 2);
+        assert!(
+            asked.borrow().iter().all(|&n| n < 1000),
+            "{:?}",
+            asked.borrow()
+        );
     }
 
     #[test]
