@@ -226,8 +226,7 @@ impl Output {
         let mut partial = path.as_os_str().to_owned();
         partial.push(".partial");
         let partial = PathBuf::from(partial);
-        let file = create_output(&partial, source)?;
-        signals::remove_on_interrupt(partial.clone());
+        let file = signals::create_removable(&partial, || create_output(&partial, source))?;
         Ok((
             Output {
                 path: path.to_path_buf(),
@@ -268,6 +267,8 @@ impl Output {
             },
             Err(e) => return Err(fail(e).into()),
         }
+        // the partial name is free again: never delete what may come there
+        signals::keep(&self.partial);
         // the new name on disk too (not every file system can sync a
         // directory: best effort)
         let dir = match self.path.parent() {
@@ -424,7 +425,10 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         let source = source.clone();
         std::sync::Arc::new(move || {
             let (path, file) = temp_file(&source, "errors").map_err(io::Error::other)?;
+            // no name, so nothing to delete later (should this fail, it is
+            // still listed and deleted when the run ends)
             std::fs::remove_file(&path)?;
+            signals::keep(&path);
             Ok(file)
         })
     };
@@ -776,13 +780,13 @@ fn store_file(index: Option<&Path>, source: &Path) -> Result<(PathBuf, bool), St
         return Ok((p.to_path_buf(), false));
     }
     let (path, _) = temp_file(source, "sqlite")?;
-    signals::remove_on_interrupt(path.clone());
     Ok((path, true))
 }
 
 /// A new file `peeptree-PID-N.EXT`, readable and writable by the user only:
 /// in $TMPDIR (per user on macOS), else /var/tmp on Linux (on disk; /tmp
-/// is often in memory), never inside the source.
+/// is often in memory), never inside the source. It is deleted when the
+/// run ends, however it ends.
 fn temp_file(source: &Path, ext: &str) -> Result<(PathBuf, File), String> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = std::env::var_os("TMPDIR").filter(|d| !d.is_empty()) {
@@ -805,7 +809,7 @@ fn temp_file(source: &Path, ext: &str) -> Result<(PathBuf, File), String> {
                 nanos
             );
             let path = dir.join(name);
-            match create_output(&path, source) {
+            match signals::create_removable(&path, || create_output(&path, source)) {
                 Ok(file) => return Ok((path, file)),
                 Err(e) => last = e.to_string(),
             }
