@@ -1,5 +1,6 @@
 //! TSV mapping of flat names back to the original files.
 
+use crate::errlog::Log;
 use crate::tree::{Kind, Tree};
 use crate::unpack::Problem;
 use crate::walk::ScanError;
@@ -366,8 +367,8 @@ impl Status {
 pub fn write_report(
     mut w: impl Write,
     status: &Status,
-    scan: &[ScanError],
-    unpack: &[Problem],
+    scan: &mut Log<ScanError>,
+    unpack: &mut Log<Problem>,
 ) -> io::Result<()> {
     writeln!(
         w,
@@ -377,15 +378,15 @@ pub fn write_report(
             .replace("#peeptree-manifest", "#peeptree-errors")
     )?;
     writeln!(w, "phase\tkind\tpath\tsource\tmessage")?;
-    for e in scan {
+    scan.for_each(|e| {
         let path = escape(e.path.as_os_str().as_bytes());
         writeln!(
             w,
             "scan\terror\t{path}\t{path}\t{}",
             escape(e.message.as_bytes())
-        )?;
-    }
-    for p in unpack {
+        )
+    })?;
+    unpack.for_each(|p| {
         writeln!(
             w,
             "unpack\t{}\t{}\t{}\t{}",
@@ -393,8 +394,8 @@ pub fn write_report(
             escape(&p.path),
             escape(p.source.as_os_str().as_bytes()),
             escape(p.message.as_bytes())
-        )?;
-    }
+        )
+    })?;
     w.flush()
 }
 

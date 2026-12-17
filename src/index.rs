@@ -2,6 +2,7 @@
 //! the errors and how the run went, for queries such as "every JPEG larger
 //! than 5 MB modified in March".
 
+use crate::errlog::Log;
 use crate::manifest::{Row, Status};
 use crate::unpack::Problem;
 use crate::walk::ScanError;
@@ -64,8 +65,8 @@ pub fn write(
     path: &Path,
     rows: impl Iterator<Item = Row>,
     status: &Status,
-    scan: &[ScanError],
-    unpack: &[Problem],
+    scan: &mut Log<ScanError>,
+    unpack: &mut Log<Problem>,
 ) -> rusqlite::Result<()> {
     let mut db = Connection::open(path)?;
     // Written once, from scratch: no journal needed while filling it.
@@ -81,8 +82,8 @@ pub fn write_into(
     store_root: Option<&Path>,
     rows: impl Iterator<Item = Row>,
     status: &Status,
-    scan: &[ScanError],
-    unpack: &[Problem],
+    scan: &mut Log<ScanError>,
+    unpack: &mut Log<Problem>,
 ) -> rusqlite::Result<()> {
     db.execute_batch(SCHEMA)?;
     let tx = db.transaction()?;
@@ -144,19 +145,25 @@ pub fn write_into(
         let mut err = tx.prepare(
             "INSERT INTO errors (phase, kind, path, source, message) VALUES (?1, ?2, ?3, ?4, ?5)",
         )?;
-        for e in scan {
+        // read back from the error log's file, maybe: its errors are I/O ones
+        let io = |r: rusqlite::Result<usize>| r.map(drop).map_err(std::io::Error::other);
+        let sql = |e: std::io::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(e));
+        scan.for_each(|e| {
             let p = text(e.path.as_os_str().as_bytes());
-            err.execute(params!["scan", "error", p, p, e.message])?;
-        }
-        for p in unpack {
-            err.execute(params![
-                "unpack",
-                if p.limit { "limit" } else { "error" },
-                text(&p.path),
-                text(p.source.as_os_str().as_bytes()),
-                p.message
-            ])?;
-        }
+            io(err.execute(params!["scan", "error", p, p, e.message]))
+        })
+        .map_err(sql)?;
+        unpack
+            .for_each(|p| {
+                io(err.execute(params![
+                    "unpack",
+                    if p.limit { "limit" } else { "error" },
+                    text(&p.path),
+                    text(p.source.as_os_str().as_bytes()),
+                    p.message
+                ]))
+            })
+            .map_err(sql)?;
     }
     tx.commit()?;
     db.execute_batch(INDEXES)?;
@@ -220,7 +227,14 @@ mod tests {
             report: None,
         };
         let rows = vec![row(2, b"a.png", "file"), row(3, b"bad\xff", "file")];
-        write(&path, rows.into_iter(), &status, &[], &[]).unwrap();
+        write(
+            &path,
+            rows.into_iter(),
+            &status,
+            &mut Log::default(),
+            &mut Log::default(),
+        )
+        .unwrap();
         let db = Connection::open(&path).unwrap();
         let n: i64 = db
             .query_row(

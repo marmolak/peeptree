@@ -397,7 +397,7 @@ fn a_very_deep_path_is_a_limit_not_a_crash() {
     attach_image(&mut tree, dir, ROOT, img, &mut stats);
     assert!(tree.child(dir, b"ok").is_some());
     assert_eq!(stats.problems.len(), 1);
-    assert!(stats.problems[0].limit);
+    assert!(stats.problems.in_memory()[0].limit);
 }
 
 #[test]
@@ -459,7 +459,7 @@ fn empty_entries_are_paid_for() {
     let mut stats = Stats::default();
     attach_image(&mut tree, dir, ROOT, img, &mut stats);
     assert_eq!(stats.problems.len(), 1);
-    assert!(stats.problems[0].limit);
+    assert!(stats.problems.in_memory()[0].limit);
     let d = tree.child(dir, b"d").unwrap();
     let Kind::Dir { children, .. } = &tree.nodes[d].kind else {
         panic!()
@@ -738,7 +738,7 @@ fn fit_images_not_found_are_errors_in_a_note() {
     let mut stats = Stats::default();
     attach(&mut tree, dir, ROOT, parts, &mut stats);
     assert_eq!(stats.problems.len(), 1);
-    let p = &stats.problems[0];
+    let p = &stats.problems.in_memory()[0];
     assert!(!p.limit);
     assert!(
         p.message.contains("image \"bad\": no data"),
@@ -820,7 +820,7 @@ fn formats_nested_too_deep_are_a_limit() {
                 };
                 attach(&mut tree, dir, ROOT, vec![deep], &mut stats);
                 assert_eq!(stats.problems.len(), 1);
-                assert!(stats.problems[0].limit);
+                assert!(stats.problems.in_memory()[0].limit);
                 break;
             }
             Some(Err(_)) => panic!("level {level}: not decompressed"),

@@ -7,6 +7,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod cpio;
 mod decode;
+mod errlog;
 mod ext;
 mod filter;
 mod fit;
@@ -196,6 +197,7 @@ fn create_output(path: &Path, source: &Path) -> Result<File, Box<dyn Error>> {
     ensure_outside(path, source)?;
     // case data: readable by the analyst only
     Ok(std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -416,6 +418,15 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         })
     };
     let switch = Switch::new(threshold, walk::BATCH, &open_store);
+    // errors past the first few thousand: in a file without a name
+    let spill_to: errlog::Opener = {
+        let source = source.clone();
+        std::sync::Arc::new(move || {
+            let (path, file) = temp_file(&source, "errors").map_err(io::Error::other)?;
+            std::fs::remove_file(&path)?;
+            Ok(file)
+        })
+    };
     let res = walk::walk(
         &source,
         cli.one_file_system,
@@ -424,6 +435,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         cli.add_ext,
         &guard,
         Some(&|batch| switch.push(batch)),
+        errlog::Log::spilling(errlog::IN_MEMORY, spill_to.clone()),
     );
     let outcome = switch.finish();
     let mut res = res?;
@@ -461,9 +473,10 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     };
     res.files = Vec::new();
 
-    for e in &res.errors {
+    res.errors.for_each(|e| {
         eprintln!("peeptree: {}: {}", e.path.display(), e.message);
-    }
+        Ok(())
+    })?;
     let s = &res.stats;
     if ext_filter.is_some() {
         eprintln!("peeptree: filter left out {} files", s.filtered);
@@ -494,7 +507,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         res.errors.len()
     );
 
-    let mut problems = Vec::new();
+    let mut problems = errlog::Log::default();
     if cli.unpack {
         let t1 = Instant::now();
         let mut unpacker = unpack::Unpacker::new(
@@ -502,6 +515,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
             cli.unpack_mem_mib.saturating_mul(1 << 20),
             cli.unpack_max_depth,
         );
+        unpacker.stats.problems = errlog::Log::spilling(errlog::IN_MEMORY, spill_to);
         match &store {
             None => {
                 let roots: Vec<usize> = match &tree.nodes[tree::ROOT].kind {
@@ -551,14 +565,16 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         }
         let mut u = unpacker.stats;
         problems = std::mem::take(&mut u.problems);
-        let errors: Vec<_> = problems.iter().filter(|p| !p.limit).collect();
-        for p in &errors {
-            eprintln!(
-                "peeptree: unpack: {}: {}",
-                String::from_utf8_lossy(&p.path),
-                p.message
-            );
-        }
+        problems.for_each(|p| {
+            if !p.limit {
+                eprintln!(
+                    "peeptree: unpack: {}: {}",
+                    String::from_utf8_lossy(&p.path),
+                    p.message
+                );
+            }
+            Ok(())
+        })?;
         eprintln!(
             "peeptree: unpack: {} of {} scanned files contain embedded data, {} parts ({} not \
              identified by binwalk), in {:.2?}; {} files larger than {} MiB not scanned; {} errors",
@@ -569,7 +585,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
             t1.elapsed(),
             u.too_large,
             cli.unpack_max_mib,
-            errors.len()
+            problems.len() - problems.limits()
         );
         if u.images + u.images_failed > 0 {
             eprintln!(
@@ -605,10 +621,8 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
         store: store_mode,
         source: source.as_os_str().as_bytes().to_vec(),
         scan_errors: res.errors.len(),
-        unpack_errors: cli
-            .unpack
-            .then(|| problems.iter().filter(|p| !p.limit).count()),
-        unpack_limits: problems.iter().filter(|p| p.limit).count(),
+        unpack_errors: cli.unpack.then(|| problems.len() - problems.limits()),
+        unpack_limits: problems.limits(),
         strict_limits: cli.strict_limits,
         symlinks: cli.symlinks.name(),
         report: report_path
@@ -618,14 +632,15 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     // All outputs are written first, then given their names, the manifest
     // last: when it is there, so is the rest.
     if let Some((_, f)) = report_out.as_mut() {
-        manifest::write_report(BufWriter::new(f), &status, &res.errors, &problems)?;
+        manifest::write_report(BufWriter::new(f), &status, &mut res.errors, &mut problems)?;
     }
     if let Some(out) = &index_out {
         let rows = manifest::tree_rows(&tree);
         match &store {
-            None => index::write(&out.partial, rows, &status, &res.errors, &problems),
+            None => index::write(&out.partial, rows, &status, &mut res.errors, &mut problems),
             Some(st) => st.with_db(|db| {
-                index::write_into(db, Some(&source), rows, &status, &res.errors, &problems)
+                let (scan, unpack) = (&mut res.errors, &mut problems);
+                index::write_into(db, Some(&source), rows, &status, scan, unpack)
             }),
         }
         .map_err(|e| format!("{}: {e}", out.path.display()))?;
@@ -748,12 +763,20 @@ fn name_in_memory(
 }
 
 /// Where the SQLite store goes: the index file (already made, empty), or a
-/// new temporary file: in $TMPDIR (per user on macOS), else /var/tmp on
-/// Linux (on disk; /tmp often is not), never inside the source.
+/// new temporary file ([`temp_file`]).
 fn store_file(index: Option<&Path>, source: &Path) -> Result<(PathBuf, bool), String> {
     if let Some(p) = index {
         return Ok((p.to_path_buf(), false));
     }
+    let (path, _) = temp_file(source, "sqlite")?;
+    signals::remove_on_interrupt(path.clone());
+    Ok((path, true))
+}
+
+/// A new file `peeptree-PID-N.EXT`, readable and writable by the user only:
+/// in $TMPDIR (per user on macOS), else /var/tmp on Linux (on disk; /tmp
+/// is often in memory), never inside the source.
+fn temp_file(source: &Path, ext: &str) -> Result<(PathBuf, File), String> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = std::env::var_os("TMPDIR").filter(|d| !d.is_empty()) {
         dirs.push(PathBuf::from(d));
@@ -770,16 +793,13 @@ fn store_file(index: Option<&Path>, source: &Path) -> Result<(PathBuf, bool), St
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_nanos());
             let name = format!(
-                "peeptree-{}-{:08x}{attempt}.sqlite",
+                "peeptree-{}-{:08x}{attempt}.{ext}",
                 std::process::id(),
                 nanos
             );
             let path = dir.join(name);
             match create_output(&path, source) {
-                Ok(_) => {
-                    signals::remove_on_interrupt(path.clone());
-                    return Ok((path, true));
-                }
+                Ok(file) => return Ok((path, file)),
                 Err(e) => last = e.to_string(),
             }
         }
@@ -1064,8 +1084,18 @@ mod tests {
             pushes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             switch.push(b)
         };
-        walk::walk_batched(dir, false, None, filter::MatchMode::Name, false, &guard, Some(&sink), 3)
-            .unwrap();
+        walk::walk_batched(
+            dir,
+            false,
+            None,
+            filter::MatchMode::Name,
+            false,
+            &guard,
+            Some(&sink),
+            errlog::Log::default(),
+            3,
+        )
+        .unwrap();
         pushes.into_inner()
     }
 
@@ -1102,7 +1132,10 @@ mod tests {
         // what was held in memory goes out in parts too, none bigger than a
         // batch (a capacity of 4 is a batch of 3 grown by pushing; more would
         // be the rest of what was held)
-        assert!(seen.iter().all(|(len, cap, _)| *len <= 3 && *cap <= 4), "{seen:?}");
+        assert!(
+            seen.iter().all(|(len, cap, _)| *len <= 3 && *cap <= 4),
+            "{seen:?}"
+        );
         let mut rels: Vec<_> = seen.iter().flat_map(|s| s.2.clone()).collect();
         rels.sort();
         let mut want: Vec<_> = (0..10).map(|i| PathBuf::from(format!("f{i:03}"))).collect();
@@ -1121,7 +1154,10 @@ mod tests {
         assert!(pushes <= 3, "{pushes} batches");
         match switch.finish() {
             Outcome::Failed(e) => {
-                assert!(e.contains("no space") && e.contains("--store memory"), "{e}")
+                assert!(
+                    e.contains("no space") && e.contains("--store memory"),
+                    "{e}"
+                )
             }
             _ => panic!("the scan went on in memory"),
         }
@@ -1148,14 +1184,20 @@ mod tests {
         let switch = Switch::new(0, 3, &open);
         let pushes = scan_into(&dir, &switch);
         assert!(pushes <= 2, "{pushes} batches");
-        assert!(matches!(switch.finish(), Outcome::Sqlite { db: Err(_), .. }));
+        assert!(matches!(
+            switch.finish(),
+            Outcome::Sqlite { db: Err(_), .. }
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn chunks_are_small_and_in_order() {
         let parts: Vec<Vec<u32>> = chunks((0..10_000).collect(), 4096).collect();
-        assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), [4096, 4096, 1808]);
+        assert_eq!(
+            parts.iter().map(Vec::len).collect::<Vec<_>>(),
+            [4096, 4096, 1808]
+        );
         // each part holds only itself, not the rest of the batch
         assert!(parts.iter().all(|p| p.capacity() <= 4096));
         assert!(parts.concat().into_iter().eq(0..10_000));

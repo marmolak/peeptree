@@ -1,11 +1,12 @@
 //! Parallel recursive scan of the source tree. Never follows symlinks.
 
+use crate::errlog::{self, Log};
 use crate::filter::{self, ExtFilter, MatchMode};
 use crate::guard::AtimeGuard;
 use crate::stat::Stat;
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -50,9 +51,23 @@ pub struct ScanError {
     pub message: String,
 }
 
+impl errlog::Record for ScanError {
+    fn put(&self, w: &mut dyn io::Write) -> io::Result<()> {
+        errlog::put_bytes(w, self.path.as_os_str().as_bytes())?;
+        errlog::put_bytes(w, self.message.as_bytes())
+    }
+
+    fn get(r: &mut dyn io::Read) -> io::Result<Self> {
+        Ok(ScanError {
+            path: PathBuf::from(std::ffi::OsString::from_vec(errlog::get_bytes(r)?)),
+            message: errlog::get_string(r)?,
+        })
+    }
+}
+
 pub struct WalkResult {
     pub files: Vec<Found>,
-    pub errors: Vec<ScanError>,
+    pub errors: Log<ScanError>,
     pub stats: Stats,
 }
 
@@ -69,7 +84,7 @@ struct Ctx<'a> {
     /// The sink said stop: read nothing more.
     stop: AtomicBool,
     batch: usize,
-    errors: Mutex<Vec<ScanError>>,
+    errors: Mutex<Log<ScanError>>,
     dirs: AtomicU64,
     symlinks: AtomicU64,
     special: AtomicU64,
@@ -99,6 +114,7 @@ impl Ctx<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn walk(
     root: &Path,
     one_fs: bool,
@@ -107,8 +123,11 @@ pub fn walk(
     add_ext: bool,
     guard: &AtimeGuard,
     sink: Option<Sink>,
+    errors: Log<ScanError>,
 ) -> io::Result<WalkResult> {
-    walk_batched(root, one_fs, filter, mode, add_ext, guard, sink, BATCH)
+    walk_batched(
+        root, one_fs, filter, mode, add_ext, guard, sink, errors, BATCH,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -120,6 +139,7 @@ pub(crate) fn walk_batched(
     add_ext: bool,
     guard: &AtimeGuard,
     sink: Option<Sink>,
+    errors: Log<ScanError>,
     batch: usize,
 ) -> io::Result<WalkResult> {
     let root_meta = fs::symlink_metadata(root)?;
@@ -142,7 +162,7 @@ pub(crate) fn walk_batched(
         sink,
         stop: AtomicBool::new(false),
         batch,
-        errors: Mutex::new(Vec::new()),
+        errors: Mutex::new(errors),
         dirs: AtomicU64::new(0),
         symlinks: AtomicU64::new(0),
         special: AtomicU64::new(0),
@@ -321,7 +341,18 @@ mod tests {
 
     fn run(dir: &Path, sink: Sink) -> WalkResult {
         let guard = AtimeGuard::new(true);
-        walk_batched(dir, false, None, MatchMode::Name, false, &guard, Some(sink), 3).unwrap()
+        walk_batched(
+            dir,
+            false,
+            None,
+            MatchMode::Name,
+            false,
+            &guard,
+            Some(sink),
+            Log::default(),
+            3,
+        )
+        .unwrap()
     }
 
     #[test]

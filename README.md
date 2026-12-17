@@ -391,7 +391,11 @@ not complete. Peeptree goes on, but says so everywhere:
   the view for `unpack`), `source` (the original file), `message`. It is
   written to `--error-report FILE`, or with `--manifest FILE` to
   `FILE.errors.tsv`; like the manifest it must be a new file outside the
-  source. Without either, errors go to stderr only.
+  source. Without either, errors go to stderr only. However many there
+  are (damaged media can give millions), all are kept: past the first
+  4096 they wait in a temporary file that has no name (deleted as soon as
+  it is made, in the same directory as a temporary SQLite store), not in
+  memory.
 - **`kind`:** `error`, or `limit` for what `--unpack-max-mib`,
   `--unpack-mem-mib` and `--unpack-max-depth` left out. Limits are your choice and are listed, but do
   not make a run incomplete, unless `--strict-limits` is given: then they

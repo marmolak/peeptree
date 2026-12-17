@@ -113,6 +113,31 @@ pub struct Problem {
     pub message: String,
 }
 
+impl crate::errlog::Record for Problem {
+    fn put(&self, w: &mut dyn io::Write) -> io::Result<()> {
+        use crate::errlog::put_bytes;
+        put_bytes(w, &self.path)?;
+        put_bytes(w, self.source.as_os_str().as_bytes())?;
+        put_bytes(w, &[self.limit as u8])?;
+        put_bytes(w, self.message.as_bytes())
+    }
+
+    fn get(r: &mut dyn io::Read) -> io::Result<Self> {
+        use crate::errlog::{get_bytes, get_string};
+        use std::os::unix::ffi::OsStringExt;
+        Ok(Problem {
+            path: get_bytes(r)?,
+            source: PathBuf::from(std::ffi::OsString::from_vec(get_bytes(r)?)),
+            limit: get_bytes(r)? == [1],
+            message: get_string(r)?,
+        })
+    }
+
+    fn is_limit(&self) -> bool {
+        self.limit
+    }
+}
+
 #[derive(Default)]
 pub struct Stats {
     /// Files scanned.
@@ -152,7 +177,7 @@ pub struct Stats {
     /// Files left out because they are larger than the limit.
     pub too_large: u64,
     /// Everything not shown in full, for the error report.
-    pub problems: Vec<Problem>,
+    pub problems: crate::errlog::Log<Problem>,
 }
 
 /// Read the whole file, refusing to go on if it changed since the scan or
