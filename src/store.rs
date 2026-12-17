@@ -19,6 +19,10 @@ use std::thread::JoinHandle;
 /// Inodes of files in the store start here; below are the in-memory nodes.
 pub const INO_BASE: u64 = 1 << 40;
 
+/// Files named at a time in the last naming pass (small in tests, so that
+/// they go over pages).
+const NAMING_PAGE: usize = if cfg!(test) { 3 } else { 4096 };
+
 const SCHEMA: &str = "
 CREATE TABLE scan (
     rel BLOB NOT NULL, base BLOB NOT NULL, view_base BLOB NOT NULL,
@@ -204,18 +208,30 @@ fn assign_names(db: &Connection, fold_case: bool, mode: NameMode) -> rusqlite::R
     // the rest: the most specific candidate with a hash tag, in path order
     let tx = db.unchecked_transaction()?;
     {
-        let mut q = tx.prepare("SELECT id, rel, best FROM files WHERE name IS NULL ORDER BY id")?;
+        // a page at a time: when most names are shared, these are most files
+        let mut q = tx.prepare(
+            "SELECT id, rel, best FROM files WHERE name IS NULL AND id > ?1 ORDER BY id LIMIT ?2",
+        )?;
         let mut taken = tx.prepare("SELECT EXISTS (SELECT 1 FROM files WHERE key = ?1)")?;
         let mut set = tx.prepare("UPDATE files SET name = ?2, key = ?3 WHERE id = ?1")?;
-        let rest: Vec<(i64, Vec<u8>, Vec<u8>)> = q
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<_, _>>()?;
-        for (id, rel, best) in rest {
-            for cand in naming::tag_attempts(&rel, &best) {
-                let key = fold(&cand, fold_case);
-                if !taken.query_row([&key], |r| r.get::<_, bool>(0))? {
-                    set.execute(params![id, cand, key])?;
-                    break;
+        let mut after = i64::MIN;
+        loop {
+            let page: Vec<(i64, Vec<u8>, Vec<u8>)> = q
+                .query_map(params![after, NAMING_PAGE as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            let Some(&(last, ..)) = page.last() else {
+                break;
+            };
+            after = last;
+            for (id, rel, best) in page {
+                for cand in naming::tag_attempts(&rel, &best) {
+                    let key = fold(&cand, fold_case);
+                    if !taken.query_row([&key], |r| r.get::<_, bool>(0))? {
+                        set.execute(params![id, cand, key])?;
+                        break;
+                    }
                 }
             }
         }
