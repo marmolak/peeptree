@@ -28,14 +28,29 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
             }
             Err(err) => return Err(err.to_string()),
         };
-        let h = e.header();
-        let meta = Meta {
-            mode: (h.mode().unwrap_or(0) & 0o7777) as u16,
-            uid: h.uid().unwrap_or(0) as u32,
-            gid: h.gid().unwrap_or(0) as u32,
-            mtime: h.mtime().unwrap_or(0) as u32,
-        };
         let raw_path = e.path_bytes().into_owned();
+        let h = e.header();
+        // a field the header has but cannot be read is shown as 0, and said
+        let mut unreadable = Vec::new();
+        let mut field = |name, v: std::io::Result<u64>| {
+            v.unwrap_or_else(|_| {
+                unreadable.push(name);
+                0
+            })
+        };
+        let meta = Meta {
+            mode: (field("mode", h.mode().map(u64::from)) & 0o7777) as u16,
+            uid: field("owner", h.uid()) as u32,
+            gid: field("group", h.gid()) as u32,
+            mtime: field("modification time", h.mtime()) as u32,
+        };
+        if !unreadable.is_empty() {
+            b.problems.push(format!(
+                "{}: {} not readable in the archive, shown as 0",
+                String::from_utf8_lossy(&raw_path),
+                unreadable.join(", ")
+            ));
+        }
         let link = e.link_name_bytes().map(|l| l.into_owned());
         let entry_type = h.entry_type();
         let kind = match entry_type {
@@ -117,6 +132,8 @@ pub mod tests {
             let mut h = tar::Header::new_gnu();
             h.set_entry_type(t);
             h.set_mode(0o640);
+            h.set_uid(0);
+            h.set_gid(0);
             h.set_mtime(1_700_000_000);
             h.set_size(data.len() as u64);
             if let Some(l) = link {
@@ -151,6 +168,7 @@ pub mod tests {
     #[test]
     fn reads_tar() {
         let img = read(&sample(), |_| Ok(())).unwrap();
+        assert!(img.problems.is_empty(), "{:?}", img.problems);
         let find = |p: &[u8]| img.entries.iter().find(|e| e.path == p);
         assert!(matches!(find(b"etc").unwrap().kind, EntryKind::Dir));
         let net = find(b"etc/config/network").unwrap();
@@ -172,6 +190,9 @@ pub mod tests {
         let mut add = |path: &str, t: EntryType, data: &[u8], link: Option<&str>| {
             let mut h = tar::Header::new_gnu();
             h.set_entry_type(t);
+            h.set_mode(0o644);
+            h.set_uid(0);
+            h.set_gid(0);
             h.set_size(data.len() as u64);
             if let Some(l) = link {
                 h.set_link_name(l).unwrap();
@@ -236,6 +257,25 @@ pub mod tests {
         );
         // whole, nothing to report
         assert!(read(&archive, |_| Ok(())).unwrap().problems.is_empty());
+    }
+
+    #[test]
+    fn metadata_that_cannot_be_read_is_reported() {
+        let mut archive = linked();
+        // "small"'s header: a mode and an owner that are not numbers
+        archive[100..108].copy_from_slice(b"zzzzzzz\0");
+        archive[108..116].copy_from_slice(b"-------\0");
+        archive[148..156].fill(b' ');
+        let sum: u32 = archive[..512].iter().map(|&b| b as u32).sum();
+        archive[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let img = read(&archive, |_| Ok(())).unwrap();
+        let small = img.entries.iter().find(|e| e.path == b"small").unwrap();
+        assert_eq!((small.meta.mode, small.meta.uid), (0, 0));
+        assert!(matches!(&small.kind, EntryKind::File(d) if **d == b"x"));
+        assert_eq!(
+            img.problems,
+            ["small: mode, owner not readable in the archive, shown as 0"]
+        );
     }
 
     #[test]
