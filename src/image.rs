@@ -60,6 +60,8 @@ pub const ENTRY_COST: u64 = 512;
 /// Memory a directory the view makes above an entry takes. Each component
 /// of a path is paid for, as the archive may not list its directories.
 pub const DIR_COST: u64 = 256;
+/// Memory a problem takes besides its text (twice): two `String`s.
+pub const PROBLEM_COST: u64 = 48;
 
 /// Why a path is not shown.
 #[derive(Debug, PartialEq, Eq)]
@@ -130,7 +132,9 @@ pub fn symlink(target: &[u8]) -> EntryKind {
 /// stop ([`Builder::stopped`]).
 pub struct Builder<T> {
     pub entries: Vec<Entry>,
-    pub problems: Vec<String>,
+    problems: Vec<String>,
+    /// Problems not kept once the budget ran out, and why.
+    lost: Option<(u64, String)>,
     stopped: Option<String>,
     take: T,
 }
@@ -140,9 +144,28 @@ impl<T: FnMut(u64) -> Result<(), String>> Builder<T> {
         Builder {
             entries: Vec::new(),
             problems: Vec::new(),
+            lost: None,
             stopped: None,
             take,
         }
+    }
+
+    /// Say what went wrong. A problem is held twice (here and in the note
+    /// of what is not shown) and paid for so; past the budget it is only
+    /// counted, and the image says how many were not kept.
+    pub fn problem(&mut self, message: String) {
+        if let Some((n, _)) = &mut self.lost {
+            *n += 1;
+            return;
+        }
+        match (self.take)(PROBLEM_COST + 2 * message.len() as u64) {
+            Ok(()) => self.problems.push(message),
+            Err(why) => self.lost = Some((1, why)),
+        }
+    }
+
+    pub fn has_problems(&self) -> bool {
+        !self.problems.is_empty() || self.lost.is_some()
     }
 
     /// Ask for `n` bytes of file data.
@@ -200,7 +223,11 @@ impl<T: FnMut(u64) -> Result<(), String>> Builder<T> {
         true
     }
 
-    pub fn finish(self, format: String) -> Image {
+    pub fn finish(mut self, format: String) -> Image {
+        if let Some((n, why)) = self.lost {
+            self.problems
+                .push(format!("{n} more problems not kept: {why}"));
+        }
         Image {
             format,
             entries: self.entries,
@@ -294,6 +321,29 @@ mod tests {
             symlink(&[b'x'; MAX_LINK_LEN + 1]),
             EntryKind::OverLimit(_)
         ));
+    }
+
+    #[test]
+    fn problems_are_paid_for_and_then_only_counted() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut b = Builder::new(|n| {
+            asked.borrow_mut().push(n);
+            match asked.borrow().len() {
+                1 => Ok(()),
+                _ => Err("over --unpack-mem-mib".to_string()),
+            }
+        });
+        for i in 0..1000 {
+            b.problem(format!("p{i:03}"));
+        }
+        assert!(b.has_problems());
+        let img = b.finish("test".into());
+        // the first paid for, the next refused: only counted from then on
+        assert_eq!(*asked.borrow(), [PROBLEM_COST + 8; 2]);
+        assert_eq!(
+            img.problems,
+            ["p000", "999 more problems not kept: over --unpack-mem-mib"]
+        );
     }
 
     #[test]

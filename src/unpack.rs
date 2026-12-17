@@ -904,21 +904,39 @@ fn split_path(path: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
+/// The lines of an image's `_not_shown.txt`.
+#[derive(Default)]
+struct Note {
+    text: String,
+    count: usize,
+}
+
+impl Note {
+    fn add(&mut self, line: &str) {
+        self.text.push_str(line);
+        self.text.push('\n');
+        self.count += 1;
+    }
+}
+
 /// Show the contents of the image or archive in node `image` under `dir`.
 fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, stats: &mut Stats) {
     stats.images += 1;
     let format = img.format;
     let mut dirs = HashMap::new();
-    for p in &img.problems {
-        problem(tree, stats, dir, None, false, p.clone());
+    // what is not shown, line by line, for the note: written as it goes,
+    // and kept once (the error log has the rest, and may spill to disk)
+    let mut note = Note::default();
+    for p in img.problems {
+        note.add(&p);
+        problem(tree, stats, dir, None, false, p);
     }
-    let mut problems = img.problems;
     // data shared by hard links is in memory once
     let mut counted = std::collections::HashSet::new();
     if let Some(why) = img.stopped {
         stats.fs_omitted += 1;
-        problem(tree, stats, dir, None, true, why.clone());
-        problems.push(why);
+        note.add(&why);
+        problem(tree, stats, dir, None, true, why);
     }
     for e in img.entries {
         let shown_path = String::from_utf8_lossy(&e.path).into_owned();
@@ -954,7 +972,7 @@ fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, st
             }
             image::EntryKind::Special(what) => {
                 stats.fs_special += 1;
-                problems.push(format!(
+                note.add(&format!(
                     "{shown_path}: {what}, mode {:o}, owner {}:{} (not shown)",
                     e.meta.mode, e.meta.uid, e.meta.gid
                 ));
@@ -962,22 +980,22 @@ fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, st
             }
             image::EntryKind::Omitted(why) => {
                 stats.fs_omitted += 1;
-                problem(tree, stats, dir, Some(&e.path), false, why.clone());
-                problems.push(format!("{shown_path}: {why}"));
+                note.add(&format!("{shown_path}: {why}"));
+                problem(tree, stats, dir, Some(&e.path), false, why);
                 continue;
             }
             image::EntryKind::OverLimit(why) => {
                 stats.fs_omitted += 1;
-                problem(tree, stats, dir, Some(&e.path), true, why.clone());
-                problems.push(format!("{shown_path}: {why}"));
+                note.add(&format!("{shown_path}: {why}"));
+                problem(tree, stats, dir, Some(&e.path), true, why);
                 continue;
             }
         };
         if e.path.is_empty() {
             // a file where the root should be: nothing to name it by
             let msg = "an entry with an empty name (not shown)".to_string();
-            problem(tree, stats, dir, None, false, msg.clone());
-            problems.push(msg);
+            note.add(&msg);
+            problem(tree, stats, dir, None, false, msg);
             continue;
         }
         let (parent_path, name) = split_path(&e.path);
@@ -990,15 +1008,16 @@ fn attach_image(tree: &mut Tree, dir: usize, image: usize, img: image::Image, st
         }
         tree.add(parent, shown, kind);
     }
-    if !problems.is_empty() {
-        let mut text = format!(
-            "{} problems with this {format} (entries not shown, or shown with a warning):\n",
-            problems.len()
+    if note.count > 0 {
+        let mut text = note.text;
+        text.insert_str(
+            0,
+            &format!(
+                "{} problems with this {format} (entries not shown, or shown with a warning):\n",
+                note.count
+            ),
         );
-        for p in problems {
-            text.push_str(&p);
-            text.push('\n');
-        }
+        text.shrink_to_fit();
         let name = tree.free_name(dir, NOT_SHOWN.as_bytes());
         tree.add(
             dir,

@@ -116,7 +116,7 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
             Ok(p) => p,
             // Keep what was read before a damaged or cut-off entry.
             Err(e) if !b.entries.is_empty() => {
-                b.problems.push(format!(
+                b.problem(format!(
                     "archive damaged at byte {pos}: {e}; the rest is not read"
                 ));
                 break;
@@ -145,7 +145,7 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
                 if let Some(stored) = h.check {
                     let sum = body.iter().fold(0u32, |s, &b| s.wrapping_add(b as u32));
                     if sum != stored {
-                        b.problems.push(format!(
+                        b.problem(format!(
                             "{}: the data does not match the archive's checksum (stored \
                              {stored:#010x}, computed {sum:#010x}); shown as stored",
                             String::from_utf8_lossy(raw_name)

@@ -30,8 +30,7 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
         let mut e = match item {
             Ok(e) => e,
             Err(err) if !b.entries.is_empty() => {
-                b.problems
-                    .push(format!("archive damaged: {err}; the rest is not read"));
+                b.problem(format!("archive damaged: {err}; the rest is not read"));
                 break;
             }
             Err(err) => return Err(err.to_string()),
@@ -73,7 +72,7 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
             mtime: field("modification time", h.mtime()) as u32,
         };
         if !unreadable.is_empty() {
-            b.problems.push(format!(
+            b.problem(format!(
                 "{}: {} not readable in the archive, shown as 0",
                 String::from_utf8_lossy(&raw_path),
                 unreadable.join(", ")
@@ -119,7 +118,7 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
                         match e.read_to_end(&mut d) {
                             Ok(n) => {
                                 if n as u64 != size {
-                                    b.problems.push(format!(
+                                    b.problem(format!(
                                         "{}: cut short, the archive ends after {n} of its \
                                          {size} bytes (shown as far as it goes)",
                                         String::from_utf8_lossy(&raw_path)
@@ -148,7 +147,7 @@ pub fn read(data: &[u8], take: impl FnMut(u64) -> Result<(), String>) -> Result<
             }
         }
     }
-    if b.entries.is_empty() && b.problems.is_empty() && !b.stopped() {
+    if b.entries.is_empty() && !b.has_problems() && !b.stopped() {
         return Err("no entries".into());
     }
     Ok(b.finish("tar".into()))
