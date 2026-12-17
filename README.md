@@ -249,7 +249,8 @@ ax53.bin.unpacked/
   either. Directories an archive does not list are made
   for the files in them; paths with `..` are not shown, and neither are
   paths longer than 4096 bytes or deeper than 256 directories, nor symbolic
-  links to a target longer than 4096 bytes (these count as limits). A damaged or cut-off
+  links to a target longer than 4096 bytes (these count as limits), nor
+  symbolic links with no target (an error: no such link can be made). A damaged or cut-off
   archive shows what was read before the damage. The checksums of the cpio
   `crc` format are verified; a file that does not match is shown as stored
   and reported as an error.

@@ -260,6 +260,22 @@ pub mod tests {
     }
 
     #[test]
+    fn a_symlink_without_a_target_is_not_shown() {
+        let mut b = tar::Builder::new(Vec::new());
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(EntryType::Symlink);
+        h.set_mode(0o777);
+        h.set_uid(0);
+        h.set_gid(0);
+        h.set_size(0);
+        b.append_data(&mut h, "dangling", &b""[..]).unwrap();
+        let img = read(&b.into_inner().unwrap(), |_| Ok(())).unwrap();
+        let e = img.entries.iter().find(|e| e.path == b"dangling").unwrap();
+        // shown as not shown, with why: --unpack reports it as an error
+        assert!(matches!(&e.kind, EntryKind::Omitted(why) if why.contains("without a target")));
+    }
+
+    #[test]
     fn metadata_that_cannot_be_read_is_reported() {
         let mut archive = linked();
         // "small"'s header: a mode and an owner that are not numbers

@@ -110,7 +110,10 @@ pub fn clean_path(raw: &[u8]) -> Result<Vec<u8>, BadPath> {
 
 /// A symlink to `target`, unless the target is too long to be one.
 pub fn symlink(target: &[u8]) -> EntryKind {
-    if target.len() > MAX_LINK_LEN {
+    // no such link can be made: the image is damaged
+    if target.is_empty() {
+        EntryKind::Omitted("symlink without a target (not shown)".into())
+    } else if target.len() > MAX_LINK_LEN {
         EntryKind::OverLimit(format!(
             "symlink target of {} bytes, longer than {MAX_LINK_LEN} (not shown)",
             target.len()
@@ -276,5 +279,10 @@ mod tests {
             symlink(&[b'x'; MAX_LINK_LEN + 1]),
             EntryKind::OverLimit(_)
         ));
+    }
+
+    #[test]
+    fn a_symlink_without_a_target_is_not_shown() {
+        assert!(matches!(symlink(b""), EntryKind::Omitted(_)));
     }
 }
