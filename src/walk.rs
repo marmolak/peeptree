@@ -16,6 +16,15 @@ use std::sync::Mutex;
 /// of files is never held whole.
 pub const BATCH: usize = 4096;
 
+/// And at most about this many bytes of them: paths can be long, and the
+/// store queues a few batches.
+pub const BATCH_BYTES: usize = 1 << 20;
+
+/// The memory a found file holds.
+fn cost(f: &Found) -> usize {
+    std::mem::size_of::<Found>() + f.path.as_os_str().len() + f.rel.as_os_str().len()
+}
+
 /// Where found files go instead of the result (the store); false stops the
 /// scan (the store failed, there is no point in going on).
 pub type Sink<'a> = &'a (dyn Fn(Vec<Found>) -> bool + Sync);
@@ -91,6 +100,7 @@ struct Ctx<'a> {
     /// The sink said stop: read nothing more.
     stop: AtomicBool,
     batch: usize,
+    batch_bytes: usize,
     errors: Mutex<Log<ScanError>>,
     dirs: AtomicU64,
     symlinks: AtomicU64,
@@ -133,7 +143,16 @@ pub fn walk(
     errors: Log<ScanError>,
 ) -> io::Result<WalkResult> {
     walk_batched(
-        root, one_fs, filter, mode, add_ext, guard, sink, errors, BATCH,
+        root,
+        one_fs,
+        filter,
+        mode,
+        add_ext,
+        guard,
+        sink,
+        errors,
+        BATCH,
+        BATCH_BYTES,
     )
 }
 
@@ -148,6 +167,7 @@ pub(crate) fn walk_batched(
     sink: Option<Sink>,
     errors: Log<ScanError>,
     batch: usize,
+    batch_bytes: usize,
 ) -> io::Result<WalkResult> {
     let root_meta = fs::symlink_metadata(root)?;
     if !root_meta.is_dir() {
@@ -169,6 +189,7 @@ pub(crate) fn walk_batched(
         sink,
         stop: AtomicBool::new(false),
         batch,
+        batch_bytes,
         errors: Mutex::new(errors),
         dirs: AtomicU64::new(0),
         symlinks: AtomicU64::new(0),
@@ -204,6 +225,7 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
         Err(e) => return ctx.err(&dir, format!("directory not read: {e}")),
     };
     let mut local = Vec::new();
+    let mut bytes = 0;
     for ent in rd {
         if ctx.stop.load(Relaxed) {
             return;
@@ -274,14 +296,17 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
                 }
             }
             let rel = path.strip_prefix(ctx.root).unwrap_or(&path).to_path_buf();
-            local.push(Found {
+            let found = Found {
                 path,
                 rel,
                 meta: Stat::from_metadata(&meta),
                 content,
-            });
-            if local.len() >= ctx.batch {
+            };
+            bytes += cost(&found);
+            local.push(found);
+            if local.len() >= ctx.batch || bytes >= ctx.batch_bytes {
                 ctx.deliver(std::mem::take(&mut local));
+                bytes = 0;
             }
         } else if ft.is_symlink() {
             ctx.symlinks.fetch_add(1, Relaxed);
@@ -347,6 +372,10 @@ mod tests {
     }
 
     fn run(dir: &Path, sink: Sink) -> WalkResult {
+        run_bytes(dir, sink, BATCH_BYTES)
+    }
+
+    fn run_bytes(dir: &Path, sink: Sink, batch_bytes: usize) -> WalkResult {
         let guard = AtimeGuard::new(true);
         walk_batched(
             dir,
@@ -358,6 +387,7 @@ mod tests {
             Some(sink),
             Log::default(),
             3,
+            batch_bytes,
         )
         .unwrap()
     }
@@ -374,6 +404,31 @@ mod tests {
         got.sort();
         // 10 files in batches of 3, and the one in sub
         assert_eq!(got, [1, 1, 3, 3, 3]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn long_paths_make_smaller_batches() {
+        let dir = tree("bytes", 10);
+        let got = Mutex::new(Vec::new());
+        // room for two files of the root by their size, though three may go
+        let two = 2 * cost(&Found {
+            path: dir.join("f000"),
+            rel: "f000".into(),
+            meta: Stat::default(),
+            content: None,
+        });
+        run_bytes(
+            &dir,
+            &|b| {
+                got.lock().unwrap().push(b.len());
+                true
+            },
+            two,
+        );
+        let mut got = got.into_inner().unwrap();
+        got.sort();
+        assert_eq!(got, [1, 2, 2, 2, 2, 2]);
         fs::remove_dir_all(&dir).unwrap();
     }
 

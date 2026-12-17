@@ -1109,6 +1109,7 @@ mod tests {
             Some(&sink),
             errlog::Log::default(),
             3,
+            walk::BATCH_BYTES,
         )
         .unwrap();
         pushes.into_inner()

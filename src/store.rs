@@ -19,6 +19,11 @@ use std::thread::JoinHandle;
 /// Inodes of files in the store start here; below are the in-memory nodes.
 pub const INO_BASE: u64 = 1 << 40;
 
+/// Batches waiting for the index writer: the scan waits for the database
+/// rather than piling files up in memory. A batch is at most walk::BATCH
+/// files of about walk::BATCH_BYTES.
+const QUEUE: usize = 4;
+
 /// Files named at a time in the last naming pass (small in tests, so that
 /// they go over pages).
 const NAMING_PAGE: usize = if cfg!(test) { 3 } else { 4096 };
@@ -68,8 +73,7 @@ pub fn writer(
     SyncSender<Vec<Found>>,
     JoinHandle<rusqlite::Result<Connection>>,
 )> {
-    // bounded: the scan waits for the database instead of piling up memory
-    let (tx, rx) = sync_channel::<Vec<Found>>(64);
+    let (tx, rx) = sync_channel::<Vec<Found>>(QUEUE);
     let handle = std::thread::Builder::new()
         .name("index writer".into())
         .spawn(move || {
