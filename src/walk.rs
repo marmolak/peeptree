@@ -8,8 +8,16 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Mutex;
+
+/// How many files a directory hands on at a time: a directory of millions
+/// of files is never held whole.
+pub const BATCH: usize = 4096;
+
+/// Where found files go instead of the result (the store); false stops the
+/// scan (the store failed, there is no point in going on).
+pub type Sink<'a> = &'a (dyn Fn(Vec<Found>) -> bool + Sync);
 
 #[derive(Clone)]
 pub struct Found {
@@ -57,7 +65,10 @@ struct Ctx<'a> {
     guard: &'a AtimeGuard,
     files: Mutex<Vec<Found>>,
     /// Where found files go instead of `files` (the SQLite store).
-    sink: Option<&'a (dyn Fn(Vec<Found>) + Sync)>,
+    sink: Option<Sink<'a>>,
+    /// The sink said stop: read nothing more.
+    stop: AtomicBool,
+    batch: usize,
     errors: Mutex<Vec<ScanError>>,
     dirs: AtomicU64,
     symlinks: AtomicU64,
@@ -74,6 +85,18 @@ impl Ctx<'_> {
             message,
         });
     }
+
+    /// Hand `files` on; a sink that refuses them stops the scan.
+    fn deliver(&self, files: Vec<Found>) {
+        match self.sink {
+            Some(sink) => {
+                if !sink(files) {
+                    self.stop.store(true, Relaxed);
+                }
+            }
+            None => self.files.lock().unwrap().extend(files),
+        }
+    }
 }
 
 pub fn walk(
@@ -83,7 +106,21 @@ pub fn walk(
     mode: MatchMode,
     add_ext: bool,
     guard: &AtimeGuard,
-    sink: Option<&(dyn Fn(Vec<Found>) + Sync)>,
+    sink: Option<Sink>,
+) -> io::Result<WalkResult> {
+    walk_batched(root, one_fs, filter, mode, add_ext, guard, sink, BATCH)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_batched(
+    root: &Path,
+    one_fs: bool,
+    filter: Option<&ExtFilter>,
+    mode: MatchMode,
+    add_ext: bool,
+    guard: &AtimeGuard,
+    sink: Option<Sink>,
+    batch: usize,
 ) -> io::Result<WalkResult> {
     let root_meta = fs::symlink_metadata(root)?;
     if !root_meta.is_dir() {
@@ -103,6 +140,8 @@ pub fn walk(
         guard,
         files: Mutex::new(Vec::new()),
         sink,
+        stop: AtomicBool::new(false),
+        batch,
         errors: Mutex::new(Vec::new()),
         dirs: AtomicU64::new(0),
         symlinks: AtomicU64::new(0),
@@ -129,6 +168,9 @@ pub fn walk(
 
 /// `dir` has already passed the atime guard.
 fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u64) {
+    if ctx.stop.load(Relaxed) {
+        return;
+    }
     ctx.dirs.fetch_add(1, Relaxed);
     let rd = match fs::read_dir(&dir) {
         Ok(rd) => rd,
@@ -136,6 +178,9 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
     };
     let mut local = Vec::new();
     for ent in rd {
+        if ctx.stop.load(Relaxed) {
+            return;
+        }
         let ent = match ent {
             Ok(ent) => ent,
             Err(e) => {
@@ -208,6 +253,9 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
                 meta: Stat::from_metadata(&meta),
                 content,
             });
+            if local.len() >= ctx.batch {
+                ctx.deliver(std::mem::take(&mut local));
+            }
         } else if ft.is_symlink() {
             ctx.symlinks.fetch_add(1, Relaxed);
         } else {
@@ -216,10 +264,7 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx<'s>, dir: PathBuf, dir_dev: u
         }
     }
     if !local.is_empty() {
-        match ctx.sink {
-            Some(sink) => sink(local),
-            None => ctx.files.lock().unwrap().extend(local),
-        }
+        ctx.deliver(local);
     }
 }
 
@@ -256,5 +301,54 @@ fn select_by_content(
             );
             selected
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(name: &str, files: usize) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("peeptree-walk-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        for i in 0..files {
+            fs::write(dir.join(format!("f{i:03}")), b"").unwrap();
+        }
+        fs::write(dir.join("sub/g"), b"").unwrap();
+        dir
+    }
+
+    fn run(dir: &Path, sink: Sink) -> WalkResult {
+        let guard = AtimeGuard::new(true);
+        walk_batched(dir, false, None, MatchMode::Name, false, &guard, Some(sink), 3).unwrap()
+    }
+
+    #[test]
+    fn a_big_directory_is_handed_on_in_batches() {
+        let dir = tree("batches", 10);
+        let got = Mutex::new(Vec::new());
+        run(&dir, &|b| {
+            got.lock().unwrap().push(b.len());
+            true
+        });
+        let mut got = got.into_inner().unwrap();
+        got.sort();
+        // 10 files in batches of 3, and the one in sub
+        assert_eq!(got, [1, 1, 3, 3, 3]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_sink_that_refuses_stops_the_scan() {
+        let dir = tree("stop", 10);
+        let calls = AtomicU64::new(0);
+        run(&dir, &|_| {
+            calls.fetch_add(1, Relaxed);
+            false
+        });
+        // the first batch of the root; sub may have been read before it
+        assert!(calls.into_inner() <= 2);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -404,8 +404,18 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     let t0 = Instant::now();
     let guard = guard::AtimeGuard::new(cli.allow_atime);
     let mut tree = tree::Tree::new(fold_case);
-    let open_store = || store_file(index_out.as_ref().map(|o| o.partial.as_path()), &source);
-    let switch = Switch::new(threshold, &open_store, cli.add_ext);
+    let open_store = || -> Result<Opened, String> {
+        let (path, temp) = store_file(index_out.as_ref().map(|o| o.partial.as_path()), &source)?;
+        let db = store::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (tx, writer) = store::writer(db, cli.add_ext);
+        Ok(Opened {
+            path,
+            temp,
+            tx,
+            writer,
+        })
+    };
+    let switch = Switch::new(threshold, walk::BATCH, &open_store);
     let res = walk::walk(
         &source,
         cli.one_file_system,
@@ -422,6 +432,7 @@ fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
             let (files, renamed, ext_added) = name_in_memory(&cli, found, &mut tree);
             (None, "memory".to_string(), files, renamed, ext_added)
         }
+        Outcome::Failed(e) => return Err(e.into()),
         Outcome::Sqlite { db, path, temp } => {
             // the index's own name, not the one it has while it is written
             let path = match &index_out {
@@ -780,24 +791,29 @@ fn store_file(index: Option<&Path>, source: &Path) -> Result<(PathBuf, bool), St
 enum Outcome {
     Memory(Vec<walk::Found>),
     Sqlite {
-        db: rusqlite::Result<rusqlite::Connection>,
+        db: Result<rusqlite::Connection, String>,
         path: PathBuf,
         temp: bool,
     },
+    /// The store was needed but could not be opened.
+    Failed(String),
 }
 
+/// An SQLite store opened for the scan, and the thread writing into it.
+struct Opened {
+    path: PathBuf,
+    temp: bool,
+    tx: std::sync::mpsc::SyncSender<Vec<walk::Found>>,
+    writer: std::thread::JoinHandle<rusqlite::Result<rusqlite::Connection>>,
+}
+
+/// Opens the store when the scan needs it.
+type Opener<'a> = &'a (dyn Fn() -> Result<Opened, String> + Sync);
+
 enum SwitchState {
-    Memory {
-        files: Vec<walk::Found>,
-        /// the store could not be opened: stay in memory
-        failed: bool,
-    },
-    Sqlite {
-        tx: std::sync::mpsc::SyncSender<Vec<walk::Found>>,
-        writer: std::thread::JoinHandle<rusqlite::Result<rusqlite::Connection>>,
-        path: PathBuf,
-        temp: bool,
-    },
+    Memory(Vec<walk::Found>),
+    Sqlite(Opened),
+    Failed(String),
 }
 
 /// `v` in order, `n` at a time, each part its own allocation of at most `n`:
@@ -813,101 +829,88 @@ fn chunks<T>(v: Vec<T>, n: usize) -> impl Iterator<Item = Vec<T>> {
 /// Takes the scan's batches: keeps them in memory until there are more than
 /// `threshold` files, then moves them to the SQLite store and sends the rest
 /// there. Names, the manifest and the view do not depend on which it was.
+/// A store that cannot be opened or written ends the scan: the threshold is
+/// what keeps memory bounded, going on in memory past it is not safe.
 struct Switch<'a> {
     state: std::sync::Mutex<SwitchState>,
     threshold: usize,
-    open: &'a (dyn Fn() -> Result<(PathBuf, bool), String> + Sync),
-    add_ext: bool,
+    batch: usize,
+    open: Opener<'a>,
 }
 
 impl<'a> Switch<'a> {
-    fn new(
-        threshold: usize,
-        open: &'a (dyn Fn() -> Result<(PathBuf, bool), String> + Sync),
-        add_ext: bool,
-    ) -> Self {
+    fn new(threshold: usize, batch: usize, open: Opener<'a>) -> Self {
         Switch {
-            state: std::sync::Mutex::new(SwitchState::Memory {
-                files: Vec::new(),
-                failed: false,
-            }),
+            state: std::sync::Mutex::new(SwitchState::Memory(Vec::new())),
             threshold,
+            batch,
             open,
-            add_ext,
         }
     }
 
-    fn push(&self, batch: Vec<walk::Found>) {
+    /// Takes a batch; false: the store failed, stop the scan.
+    fn push(&self, batch: Vec<walk::Found>) -> bool {
         let mut st = self.state.lock().unwrap();
-        match &mut *st {
-            SwitchState::Sqlite { tx, .. } => {
-                // if the writer failed, finish() says why
-                let _ = tx.send(batch);
-            }
-            SwitchState::Memory { files, failed } => {
-                files.extend(batch);
-                if *failed || files.len() <= self.threshold {
-                    return;
-                }
-                let opened = (self.open)().and_then(|(path, temp)| {
-                    store::create(&path)
-                        .map(|db| (db, path.clone(), temp))
-                        .map_err(|e| format!("{}: {e}", path.display()))
-                });
-                match opened {
-                    Ok((db, path, temp)) => {
-                        if self.threshold > 0 {
-                            eprintln!(
-                                "peeptree: more than {} files: moving them to SQLite{}",
-                                self.threshold,
-                                if temp { " (temporary file)" } else { "" }
-                            );
-                        }
-                        if temp {
-                            eprintln!(
-                                "peeptree: temporary SQLite store {} (holds case data; deleted \
-                                 at the end)",
-                                path.display()
-                            );
-                        }
-                        let (tx, writer) = store::writer(db, self.add_ext);
-                        for chunk in chunks(std::mem::take(files), 4096) {
-                            let _ = tx.send(chunk);
-                        }
-                        *st = SwitchState::Sqlite {
-                            tx,
-                            writer,
-                            path,
-                            temp,
-                        };
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "peeptree: WARNING: cannot open an SQLite store ({e}); keeping \
-                             everything in memory"
-                        );
-                        *failed = true;
-                    }
-                }
-            }
+        let files = match &mut *st {
+            // a closed channel: the writer failed, finish() says why
+            SwitchState::Sqlite(o) => return o.tx.send(batch).is_ok(),
+            SwitchState::Failed(_) => return false,
+            SwitchState::Memory(files) => files,
+        };
+        files.extend(batch);
+        if files.len() <= self.threshold {
+            return true;
         }
+        let held = std::mem::take(files);
+        let opened = match (self.open)() {
+            Ok(o) => o,
+            Err(e) => {
+                *st = SwitchState::Failed(if self.threshold == 0 {
+                    format!("cannot open the SQLite store: {e}")
+                } else {
+                    format!(
+                        "more than {} files, but the SQLite store for them cannot be opened \
+                         ({e}); --store memory keeps them all in memory",
+                        self.threshold
+                    )
+                });
+                return false;
+            }
+        };
+        if self.threshold > 0 {
+            eprintln!(
+                "peeptree: more than {} files: moving them to SQLite{}",
+                self.threshold,
+                if opened.temp { " (temporary file)" } else { "" }
+            );
+        }
+        if opened.temp {
+            eprintln!(
+                "peeptree: temporary SQLite store {} (holds case data; deleted at the end)",
+                opened.path.display()
+            );
+        }
+        let sent = chunks(held, self.batch).all(|chunk| opened.tx.send(chunk).is_ok());
+        *st = SwitchState::Sqlite(opened);
+        sent
     }
 
     fn finish(self) -> Outcome {
         match self.state.into_inner().unwrap() {
-            SwitchState::Memory { files, .. } => Outcome::Memory(files),
-            SwitchState::Sqlite {
-                tx,
-                writer,
+            SwitchState::Memory(files) => Outcome::Memory(files),
+            SwitchState::Failed(e) => Outcome::Failed(e),
+            SwitchState::Sqlite(Opened {
                 path,
                 temp,
-            } => {
+                tx,
+                writer,
+            }) => {
                 drop(tx);
-                Outcome::Sqlite {
-                    db: writer.join().expect("index writer thread"),
-                    path,
-                    temp,
-                }
+                let db = match writer.join() {
+                    Ok(db) => db.map_err(|e| e.to_string()),
+                    Err(_) => Err("the index writer thread panicked".to_string()),
+                };
+                Outcome::Sqlite { db, path, temp }
             }
         }
     }
@@ -1039,6 +1042,115 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
+
+    /// A directory of `n` files and a subdirectory with one more.
+    fn scan_dir(name: &str, n: usize) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("peeptree-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for i in 0..n {
+            std::fs::write(dir.join(format!("f{i:03}")), b"").unwrap();
+        }
+        std::fs::write(dir.join("sub/g"), b"").unwrap();
+        dir
+    }
+
+    /// Scan `dir` in batches of 3 into a Switch; how many batches it took.
+    fn scan_into(dir: &Path, switch: &Switch) -> usize {
+        let guard = guard::AtimeGuard::new(true);
+        let pushes = std::sync::atomic::AtomicUsize::new(0);
+        let sink = |b| {
+            pushes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            switch.push(b)
+        };
+        walk::walk_batched(dir, false, None, filter::MatchMode::Name, false, &guard, Some(&sink), 3)
+            .unwrap();
+        pushes.into_inner()
+    }
+
+    /// A writer that records what it gets: (length, capacity, paths).
+    #[allow(clippy::type_complexity)]
+    fn recording_writer(
+        seen: std::sync::Arc<Mutex<Vec<(usize, usize, Vec<PathBuf>)>>>,
+    ) -> Result<Opened, String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<walk::Found>>(64);
+        let writer = std::thread::spawn(move || {
+            for b in rx {
+                let rels = b.iter().map(|f| f.rel.clone()).collect();
+                seen.lock().unwrap().push((b.len(), b.capacity(), rels));
+            }
+            rusqlite::Connection::open_in_memory()
+        });
+        Ok(Opened {
+            path: PathBuf::from("test.sqlite"),
+            temp: false,
+            tx,
+            writer,
+        })
+    }
+
+    #[test]
+    fn the_store_gets_every_file_once_in_small_batches() {
+        let dir = scan_dir("switch-batches", 10);
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let open = || recording_writer(seen.clone());
+        let switch = Switch::new(4, 3, &open);
+        scan_into(&dir, &switch);
+        assert!(matches!(switch.finish(), Outcome::Sqlite { db: Ok(_), .. }));
+        let seen = seen.lock().unwrap();
+        // what was held in memory goes out in parts too, none bigger than a
+        // batch (a capacity of 4 is a batch of 3 grown by pushing; more would
+        // be the rest of what was held)
+        assert!(seen.iter().all(|(len, cap, _)| *len <= 3 && *cap <= 4), "{seen:?}");
+        let mut rels: Vec<_> = seen.iter().flat_map(|s| s.2.clone()).collect();
+        rels.sort();
+        let mut want: Vec<_> = (0..10).map(|i| PathBuf::from(format!("f{i:03}"))).collect();
+        want.push(PathBuf::from("sub/g"));
+        assert_eq!(rels, want);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_opened_stops_the_scan() {
+        let dir = scan_dir("switch-noopen", 30);
+        let open = || -> Result<Opened, String> { Err("no space".into()) };
+        let switch = Switch::new(4, 3, &open);
+        let pushes = scan_into(&dir, &switch);
+        // 11 batches without the stop; the root's second one fails
+        assert!(pushes <= 3, "{pushes} batches");
+        match switch.finish() {
+            Outcome::Failed(e) => {
+                assert!(e.contains("no space") && e.contains("--store memory"), "{e}")
+            }
+            _ => panic!("the scan went on in memory"),
+        }
+        // with --store sqlite there is no memory to fall back to
+        let switch = Switch::new(0, 3, &open);
+        scan_into(&dir, &switch);
+        assert!(matches!(switch.finish(), Outcome::Failed(e) if e.contains("no space")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_writer_that_fails_stops_the_scan() {
+        let dir = scan_dir("switch-writer", 30);
+        let open = || -> Result<Opened, String> {
+            // the writer gave up: nothing takes the batches any more
+            let (tx, _) = std::sync::mpsc::sync_channel(64);
+            Ok(Opened {
+                path: PathBuf::from("test.sqlite"),
+                temp: false,
+                tx,
+                writer: std::thread::spawn(|| Err(rusqlite::Error::InvalidQuery)),
+            })
+        };
+        let switch = Switch::new(0, 3, &open);
+        let pushes = scan_into(&dir, &switch);
+        assert!(pushes <= 2, "{pushes} batches");
+        assert!(matches!(switch.finish(), Outcome::Sqlite { db: Err(_), .. }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn chunks_are_small_and_in_order() {

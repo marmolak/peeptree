@@ -351,7 +351,8 @@ The list of files and their names take memory, about 1.2 KiB per file
 | `sqlite` | always in SQLite |
 
 In SQLite, memory hardly grows with the number of files (200,000 files:
-53 MiB) at the cost of time (12 s instead of 2.4 s for those 200,000) and
+53 MiB), also when they are all in one directory (it is read in parts of
+4096 files), at the cost of time (12 s instead of 2.4 s for those 200,000) and
 slower first lookups in the view. Names, the manifest and the view are the
 same either way; which store was used is only recorded in the index (`run`
 table, key `store`) and on stderr. The directories `--unpack` makes always
@@ -365,6 +366,10 @@ only: in `$TMPDIR` (on macOS a private per-user directory), else in
 source. Its path is printed, and it is deleted when peeptree ends, also on
 Ctrl-C. It holds case data: should peeptree be killed (`kill -9`, a crash),
 delete `peeptree-*.sqlite` from that directory yourself.
+
+A store that cannot be opened or written stops the scan and the run (exit
+status 1): going on in memory past the threshold could exhaust it. `--store
+memory` keeps everything in memory on purpose.
 
 An error reading the SQLite store is never taken for a missing file: before
 the view is mounted it stops the run (exit status 1), as the manifest could
