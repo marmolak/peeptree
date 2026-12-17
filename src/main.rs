@@ -324,6 +324,26 @@ fn unsupported(e: &io::Error) -> bool {
     })
 }
 
+/// Raise the limit on open files to what the system allows (best effort):
+/// the scan may hold a directory open per level of a deep tree, on each
+/// thread. A directory that still cannot be opened is an error, said.
+fn raise_open_files() {
+    unsafe {
+        let mut lim: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) != 0 || lim.rlim_cur >= lim.rlim_max {
+            return;
+        }
+        let want = lim.rlim_max;
+        lim.rlim_cur = want;
+        if libc::setrlimit(libc::RLIMIT_NOFILE, &lim) != 0 {
+            // macOS refuses more than OPEN_MAX although the hard limit is
+            // higher
+            lim.rlim_cur = want.min(10240);
+            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
+    }
+}
+
 /// Deletes the temporary files when run() ends, however it ends.
 struct RemoveTempFiles;
 
@@ -336,11 +356,14 @@ impl Drop for RemoveTempFiles {
 fn run(cli: Cli) -> Result<i32, Box<dyn Error>> {
     let signals = signals::install()?;
     let _cleanup = RemoveTempFiles;
+    // the scan reads directories inside each other when enough wait: a
+    // stack and open files for as deep as a path goes (walk::WAITING_DIRS)
+    let mut pool = rayon::ThreadPoolBuilder::new().stack_size(walk::STACK_SIZE);
     if let Some(n) = cli.threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(n)
-            .build_global()?;
+        pool = pool.num_threads(n);
     }
+    pool.build_global()?;
+    raise_open_files();
     if cli.list_types {
         for (name, exts) in filter::PRESETS {
             println!("{name}: {}", exts.join(", "));
